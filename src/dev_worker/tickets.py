@@ -111,7 +111,9 @@ class TicketTracker(Protocol):
     def last_return(self, key: str, statuses: frozenset[str]) -> str | None:
         """Return the text, `RETURN_MARKER` removed, of the latest comment starting with that marker posted on the ticket `key` since it last entered any of the real statuses `statuses`; None when there is none.
 
-        Only comments posted by the tracker's own account count.
+        Only comments posted by the tracker's own account count, and the latest of them is
+        not read when another account edited it; an older one is not read in its place. A
+        comment edited so it no longer starts with the marker, or deleted, is not seen.
         A ticket that never entered any of `statuses` by a change of status looks at all its comments.
         Raises `TrackerError` when they or the tracker's account cannot be read.
         """
