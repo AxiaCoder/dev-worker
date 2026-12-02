@@ -148,12 +148,13 @@ class _ChangelogPage(_Page):
 
 
 class _Comment(BaseModel):
-    """A comment; its body is text or an Atlassian document, its author kept as written, whatever its shape."""
+    """A comment; its body is text or an Atlassian document, its author and the author of its last edit kept as written, whatever their shape."""
 
     id: int
     created: AwareDatetime
     body: object = None
     author: object = None
+    updateAuthor: object = None
 
 
 class _CommentPage(_Page):
@@ -598,13 +599,16 @@ class JiraTracker:
         )
 
     def last_return(self, key: str, statuses: frozenset[str]) -> str | None:
-        """Return the text, `RETURN_MARKER` removed, of the comment by the token's account with the highest id starting with that marker since the ticket `key` last entered any of the statuses `statuses`; None when there is none.
+        """Return the text, `RETURN_MARKER` removed, of the comment by the token's account with the highest id starting with that marker since the ticket `key` last entered any of the statuses `statuses`; None when there is none or when that comment was edited by another account.
 
         Only comments posted by the tracker account of the token count; one without a
-        readable author does not. The text keeps the comment's paragraphs, one per line.
-        The last entry is read as `claims` reads it; every comment counts when there is
-        none. The account is read only when a comment carries the marker. Raises as
-        `claims` does, and `TrackerError` when `twg whoami` fails or names no account.
+        readable author does not. That latest comment is not read when its last editor is
+        given and is not the token's account, an editor without a readable account
+        included; an older comment is not read in its place. The text keeps the comment's
+        paragraphs, one per line. The last entry is read as `claims` reads it; every
+        comment counts when there is none. The account is read only when a comment
+        carries the marker. Raises as `claims` does, and `TrackerError` when `twg whoami`
+        fails or names no account.
         """
         marked = [
             comment
@@ -616,14 +620,20 @@ class JiraTracker:
         account = self._account()
         latest = max(
             (
-                (comment.id, _document_text(comment.body).strip())
+                comment
                 for comment in marked
                 if _author_account(comment.author) == account
             ),
-            key=lambda found: found[0],
+            key=lambda comment: comment.id,
             default=None,
         )
-        return None if latest is None else latest[1].removeprefix(RETURN_MARKER)
+        if latest is None or (
+            latest.updateAuthor is not None
+            and _author_account(latest.updateAuthor) != account
+        ):
+            return None
+        text = _document_text(latest.body).strip()
+        return text.removeprefix(RETURN_MARKER)
 
     def _account(self) -> str:
         """Return the account id of the token; raise `TrackerError` when `twg whoami` fails or names none."""
