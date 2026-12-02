@@ -604,11 +604,12 @@ class JiraTracker:
         Only comments posted by the tracker account of the token count; one without a
         readable author does not. That latest comment is not read when its last editor is
         given and is not the token's account, an editor without a readable account
-        included; an older comment is not read in its place. The text keeps the comment's
-        paragraphs, one per line. The last entry is read as `claims` reads it; every
-        comment counts when there is none. The account is read only when a comment
-        carries the marker. Raises as `claims` does, and `TrackerError` when `twg whoami`
-        fails or names no account.
+        included; an older comment is not read in its place. A latest comment edited so it
+        no longer starts with the marker, or deleted, is not seen: the comment before it is
+        then the latest. The text keeps the comment's paragraphs, one per line. The last
+        entry is read as `claims` reads it; every comment counts when there is none. The
+        account is read only when a comment carries the marker. Raises as `claims` does,
+        and `TrackerError` when `twg whoami` fails or names no account.
         """
         marked = [
             comment
