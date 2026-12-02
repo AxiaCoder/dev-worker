@@ -2117,7 +2117,7 @@ def test_run_prepares_the_plugin_the_header_names_in_the_instance_directory(
                 instance.with_suffix(""),
                 Plugin(
                     repository="https://github.com/AxiaCoder/claude-config.git",
-                    tag="atelier--v1.0.0",
+                    tag="atelier--v1.2.0",
                 ),
             )
         ]
