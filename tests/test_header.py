@@ -61,7 +61,7 @@ def test_shipped_worker_file_loads() -> None:
     }
     assert worker.header.plugin.model_dump() == {
         "repository": "https://github.com/AxiaCoder/claude-config.git",
-        "tag": "atelier--v1.0.0",
+        "tag": "atelier--v1.2.0",
     }
     assert worker.body.strip()
 
