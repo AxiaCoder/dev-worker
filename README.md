@@ -2,7 +2,7 @@
 
 A worker that takes a framed ticket to a pull request, and merges it when nothing holds it back. An AI sits at the centre; it is given tools, and guardrails in code that it cannot bypass.
 
-**Status: design phase.** Nothing runs yet.
+**Status: first server.** The worker wakes on a server; no real ticket has gone through it yet.
 
 ## V1 in one paragraph
 
@@ -65,6 +65,10 @@ Once a run ends on `done`, its pull request is merged only if its CI passed, the
 The run that takes a ticket sent back gets, in its prompt and within 16,000 characters, the defects or failed CI that stopped the previous run, the red checks and the open review threads, each thread cut at 4,000 characters. Only comments from `OWNER`, `MEMBER` and `COLLABORATOR` accounts reach it from GitHub, and on Jira only the return comment posted by the worker's own account. On every run, first or not, `WORKER.md` and the pinned plugin have the agent read the text of pull request comments, reviews and review threads only from those same three kinds of account.
 
 An instance with a `handover` block has the files of the pull request read before that review. When one of them matches `sensitive_paths` by its path or the path it was renamed from, when the lines changed outside tests exceed `max_changed_lines` (a renamed file is a test only when both its paths match `test_paths`), or when the pull request reaches the 3000 files GitHub lists at most, the pull request stays open, unreviewed and unmerged, and the ticket goes to `in_review` with a comment naming why. When the files cannot be read, the ticket is blocked. An instance without the block merges as described above.
+
+## Running on a server
+
+[`deploy/README.md`](deploy/README.md) says how to install the worker on a Debian server, under an account of its own with its own rootless Docker daemon, both kept off the local network, and how to add an instance there; the systemd units it links are in [`deploy/systemd/`](deploy/systemd/).
 
 ## Development
 
