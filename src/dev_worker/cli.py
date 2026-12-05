@@ -51,6 +51,12 @@ from dev_worker.instance import (
     load_instance,
 )
 from dev_worker.jira import TWG_TIMEOUT_SECONDS, JiraTracker
+from dev_worker.metrics import (
+    export_metrics,
+    record_run,
+    start_metrics,
+    telemetry_environment,
+)
 from dev_worker.outcome import Outcome, UsageLimit, read_outcome, read_verdict
 from dev_worker.plugin import PluginCheckout, PluginError
 from dev_worker.repositories import (
@@ -932,6 +938,10 @@ def run_journaled(
     The worker failed unless the run was refused for a `Benign` reason, or took its
     ticket and settled it with no error of the worker's own (see `run_under_lock`), and
     its lock was released.
+
+    Once the lock is taken, the metrics of the instance named after the stem of
+    `instance_path` are started (see `start_metrics`); they are exported once the lock
+    is released, an exception raised by `handler` included (see `export_metrics`).
     """
     task_id = mandate.task_id
     refusal = check_ticket_key(mandate, instance)
@@ -960,6 +970,7 @@ def run_journaled(
     if isinstance(taken, str):
         return refused(task_id, taken)
     lock = taken
+    start_metrics(instance_path.stem)
     try:
         report = run_under_lock(
             handler, mandate, instance, worker, ticket, tracker, directory, start, began
@@ -971,6 +982,7 @@ def run_journaled(
             release_error = f"Lock file '{lock}' cannot be removed: {os_reason(error)}"
         else:
             release_error = None
+        export_metrics()
     if release_error is not None:
         output = report.output
         return RunReport(
@@ -1062,6 +1074,8 @@ def run_under_lock(
     after a disposable container (see `run_in_worktree`). `start` is the ISO 8601 UTC
     start of the run, written as is in both lines, and `began` the `time.monotonic()`
     reading taken with it. A torn last journal line is first set aside in the torn file.
+    The final status and duration of a run journaled are also recorded as metrics
+    (see `record_run`).
 
     Once its ticket is taken, the run settles it before the final line is written (see
     `settle_ticket`): by the outcome the run ended on when it is usable and its work
@@ -1151,7 +1165,9 @@ def run_under_lock(
         and not errors
         and (blocking is None or isinstance(blocking, Benign))
     )
-    entry |= {"status": output.status, "duration": time.monotonic() - mandate_began}
+    duration = time.monotonic() - mandate_began
+    entry |= {"status": output.status, "duration": duration}
+    record_run(output.status, duration)
     try:
         append_entry(directory, entry)
     except OSError as error:
@@ -1243,8 +1259,8 @@ def agent_credential(provider: Provider) -> tuple[str, str]:
             assert_never(provider)
 
 
-def container_environment(instance: Instance) -> dict[str, str] | str:
-    """Return the variables the container of `instance` receives, by name, or why one is missing.
+def container_environment(instance: Instance, name: str) -> dict[str, str] | str:
+    """Return the variables the container of `instance`, named `name`, receives, by name, or why one is missing.
 
     They are the agent credential, `GH_TOKEN` and `TWG_TOKEN`, holding the values, read
     now, of the variables `agent.token_env`, `repository.agent_token_env` and
@@ -1252,8 +1268,11 @@ def container_environment(instance: Instance) -> dict[str, str] | str:
     `TWG_SITE` and `TWG_USER`, the tracker site and account, and `IS_SANDBOX` set to `1`,
     which lets Claude Code run in `bypassPermissions` mode as root. The agent credential is
     `CLAUDE_CODE_OAUTH_TOKEN` for the `subscription` provider and `ANTHROPIC_API_KEY` for
-    `api_key`. A token variable unset or empty gives the sentence naming it; no value is
-    ever quoted.
+    `api_key`. When `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set, they also hold every
+    `OTEL_*` variable of the worker's environment, `CLAUDE_CODE_ENABLE_TELEMETRY` set to
+    `1` and `OTEL_RESOURCE_ATTRIBUTES` naming the worker and `name` (see
+    `telemetry_environment`). A token variable unset or empty gives the sentence naming
+    it; no value is ever quoted.
     """
     agent_variable, agent_service = agent_credential(instance.agent.provider)
     environment = read_tokens(
@@ -1268,16 +1287,17 @@ def container_environment(instance: Instance) -> dict[str, str] | str:
     environment["TWG_SITE"] = instance.tracker.site
     environment["TWG_USER"] = instance.tracker.user
     environment["IS_SANDBOX"] = "1"
-    return environment
+    return environment | telemetry_environment(name)
 
 
-def review_environment(instance: Instance) -> dict[str, str] | str:
-    """Return the variables the guard review container of `instance` receives, by name, or why one is missing.
+def review_environment(instance: Instance, name: str) -> dict[str, str] | str:
+    """Return the variables the guard review container of `instance`, named `name`, receives, by name, or why one is missing.
 
     They are the agent credential, as `container_environment` gives it, `IS_SANDBOX`
     set to `1`, and `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`, which
     mark `WORKDIR` as a git `safe.directory` so that git reads the mounted checkout owned
-    by another user; no repository or tracker token is among them.
+    by another user; no repository or tracker token is among them. The telemetry
+    variables follow, as `container_environment` gives them.
     """
     agent_variable, agent_service = agent_credential(instance.agent.provider)
     environment = read_tokens(
@@ -1289,7 +1309,7 @@ def review_environment(instance: Instance) -> dict[str, str] | str:
     environment["GIT_CONFIG_COUNT"] = "1"
     environment["GIT_CONFIG_KEY_0"] = "safe.directory"
     environment["GIT_CONFIG_VALUE_0"] = WORKDIR
-    return environment
+    return environment | telemetry_environment(name)
 
 
 def read_tokens(
@@ -1420,7 +1440,7 @@ def run_review(
             f"the guard review of the pull request {url} did not run: the run "
             f"ceiling of {ceiling} seconds was reached before it."
         )
-    environment = review_environment(instance)
+    environment = review_environment(instance, directory.name)
     if isinstance(environment, str):
         return f"the guard review of the pull request {url} did not run. {environment}"
     command = review_command(
@@ -1495,7 +1515,7 @@ def run_container(
             f"the {CI_WAIT_MARGIN_SECONDS} seconds kept for the agent to wait for the "
             "CI and end."
         )
-    environment = container_environment(instance)
+    environment = container_environment(instance, directory.name)
     if isinstance(environment, str):
         return environment
     outcomes = list(worker.header.outcomes.model_dump())

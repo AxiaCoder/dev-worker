@@ -4,8 +4,10 @@ import os
 import re
 import runpy
 import shutil
+import socket
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -17,8 +19,9 @@ from typing import Any
 
 import psutil
 import pytest
+from conftest import Collector, RecordingExporter
 
-from dev_worker import cli, run_journal
+from dev_worker import cli, metrics, run_journal
 from dev_worker.container import (
     MAX_STOP_CHARS,
     STOP_HEADING,
@@ -33,6 +36,7 @@ from dev_worker.github import GitHubRepository
 from dev_worker.header import HeaderError, Plugin
 from dev_worker.instance import GitIdentity, Instance, Repository, Tracker
 from dev_worker.jira import TWG_TIMEOUT_SECONDS, JiraTracker
+from dev_worker.metrics import ENDPOINT_VARIABLE, EXPORT_TIMEOUT_SECONDS
 from dev_worker.outcome import Outcome
 from dev_worker.plugin import PluginCheckout, PluginError
 from dev_worker.repositories import (
@@ -1981,6 +1985,216 @@ def test_container_runs_claude_on_the_ticket_with_the_worker_rules_and_only_the_
     ]
     assert container.readonly == [False, True]
     assert "worker-github-token" not in container.environments[0].values()
+
+
+def test_a_metrics_endpoint_hands_the_otel_variables_to_both_containers(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    instance: Path,
+    container: FakeContainer,
+    collector: str,
+) -> None:
+    monkeypatch.setenv(ENDPOINT_VARIABLE, collector)
+    monkeypatch.setenv("OTEL_METRICS_EXPORTER", "otlp")
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "worker=inherited")
+
+    answer = run_mandate(
+        monkeypatch, capsysbinary, encode(valid_input()), instance=instance
+    )
+
+    assert answer["status"] == "completed"
+    telemetry = {
+        ENDPOINT_VARIABLE: collector,
+        "OTEL_METRICS_EXPORTER": "otlp",
+        "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+        "OTEL_RESOURCE_ATTRIBUTES": "worker=dev-worker,instance=instance",
+    }
+    agent, review = container.environments
+    assert {name: agent[name] for name in telemetry} == telemetry
+    assert {name: review[name] for name in telemetry} == telemetry
+
+
+def test_no_metrics_endpoint_hands_no_otel_variable_to_the_containers(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    instance: Path,
+    container: FakeContainer,
+) -> None:
+    monkeypatch.setenv("OTEL_METRICS_EXPORTER", "otlp")
+
+    answer = run_mandate(
+        monkeypatch, capsysbinary, encode(valid_input()), instance=instance
+    )
+
+    assert answer["status"] == "completed"
+    for environment in container.environments:
+        assert not any(name.startswith("OTEL_") for name in environment)
+        assert "CLAUDE_CODE_ENABLE_TELEMETRY" not in environment
+
+
+def test_a_journaled_run_reaches_the_metrics_endpoint_once(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    instance: Path,
+    collector: str,
+) -> None:
+    monkeypatch.setenv(ENDPOINT_VARIABLE, collector)
+
+    answer = run_mandate(
+        monkeypatch, capsysbinary, encode(valid_input()), instance=instance
+    )
+
+    assert answer["status"] == "completed"
+    [request] = Collector.received
+    [resource] = request.resource_metrics
+    attributes = {a.key: a.value.string_value for a in resource.resource.attributes}
+    assert attributes["worker"] == "dev-worker"
+    assert attributes["instance"] == "instance"
+    metrics = {m.name: m for s in resource.scope_metrics for m in s.metrics}
+    [runs] = metrics["dev_worker.runs"].sum.data_points
+    assert runs.as_int == 1
+    assert {a.key: a.value.string_value for a in runs.attributes} == {
+        "status": "completed"
+    }
+    [duration] = metrics["dev_worker.run.duration"].histogram.data_points
+    assert duration.count == 1
+    assert duration.sum == journal_lines(instance)[-1]["duration"]
+
+
+def test_a_refused_run_records_no_metric(
+    capsysbinary: pytest.CaptureFixture[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    instance: Path,
+    exporter: RecordingExporter,
+) -> None:
+    run_mandate(monkeypatch, capsysbinary, encode(valid_input()), instance=instance)
+    monkeypatch.setattr(
+        cli, "start_metrics", partial(metrics.start_metrics, exporter=exporter)
+    )
+
+    answer = run_mandate(
+        monkeypatch, capsysbinary, encode(valid_input()), instance=instance
+    )
+
+    assert_failed(answer, "task-1", "has already been run")
+    assert exporter.resources() == []
+
+
+def test_a_silent_metrics_endpoint_leaves_the_run_its_output_and_journal(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    instance: Path,
+) -> None:
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        port = silent.getsockname()[1]
+        monkeypatch.setenv(
+            ENDPOINT_VARIABLE, f"http://127.0.0.1:{port}/opentelemetry/v1/metrics"
+        )
+        started = time.monotonic()
+        answer = run_mandate(
+            monkeypatch, capsysbinary, encode(valid_input()), instance=instance
+        )
+        elapsed = time.monotonic() - started
+
+    assert answer["status"] == "completed"
+    assert answer["errors"] == []
+    assert [line["status"] for line in journal_lines(instance)] == [
+        "running",
+        "completed",
+    ]
+    assert elapsed < EXPORT_TIMEOUT_SECONDS + 3
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("OTEL_METRICS_EXEMPLAR_FILTER", "bogus"),
+        ("OTEL_PYTHON_EXPORTER_OTLP_HTTP_METRICS_CREDENTIAL_PROVIDER", "nope"),
+    ],
+)
+def test_metrics_that_cannot_start_leave_the_run_its_output_journal_and_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    instance: Path,
+    collector: str,
+    variable: str,
+    value: str,
+) -> None:
+    monkeypatch.setenv(ENDPOINT_VARIABLE, collector)
+    monkeypatch.setenv(variable, value)
+
+    answer = run_mandate(
+        monkeypatch, capsysbinary, encode(valid_input()), instance=instance
+    )
+
+    assert answer["status"] == "completed"
+    assert answer["errors"] == []
+    assert [line["status"] for line in journal_lines(instance)] == [
+        "running",
+        "completed",
+    ]
+    assert not (instance.with_suffix("") / run_journal.LOCK_FILE).exists()
+    assert Collector.received == []
+
+
+def test_metrics_that_cannot_start_leave_the_wake_its_output_and_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    instance: Path,
+    collector: str,
+) -> None:
+    monkeypatch.setenv(ENDPOINT_VARIABLE, collector)
+    monkeypatch.setenv("OTEL_METRICS_EXEMPLAR_FILTER", "bogus")
+    picked = ticket_on("DEMO-1")
+    list_tickets(monkeypatch, listed=(picked,), answer=picked)
+
+    code, answer = wake(capsysbinary, instance)
+
+    assert code == 0
+    assert answer is not None
+    assert answer["status"] == "completed"
+    assert [line["status"] for line in journal_lines(instance)] == [
+        "running",
+        "completed",
+    ]
+    assert not (instance.with_suffix("") / run_journal.LOCK_FILE).exists()
+
+
+class ShutdownExporter(RecordingExporter):
+    """A `RecordingExporter` that notes it was shut down."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.shut_down = False
+
+    def shutdown(self, timeout_millis: float = 30_000, **kwargs: Any) -> None:
+        """Note the shutdown."""
+        self.shut_down = True
+
+
+def test_a_mandate_that_raises_still_exports_its_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    instance: Path,
+) -> None:
+    def explode(
+        mandate: MandateInput, resolved: Instance, outcome: Outcome
+    ) -> MandateOutput:
+        raise RuntimeError("boom")
+
+    exporter = ShutdownExporter()
+    monkeypatch.setitem(cli.MANDATES, "deliver_ticket", explode)
+    monkeypatch.setattr(
+        cli, "start_metrics", partial(metrics.start_metrics, exporter=exporter)
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_mandate(monkeypatch, capsysbinary, encode(valid_input()), instance=instance)
+
+    assert exporter.shut_down
+    assert exporter.points("dev_worker.runs") == []
 
 
 @pytest.mark.parametrize(
