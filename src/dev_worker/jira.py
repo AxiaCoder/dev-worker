@@ -122,9 +122,9 @@ class _PageInfo(BaseModel):
 
 
 class _Page(BaseModel):
-    """A page of a paged `twg` query."""
+    """A page of a paged `twg` query; one whose answer has no `pageInfo` is the last page."""
 
-    pageInfo: _PageInfo
+    pageInfo: _PageInfo = _PageInfo(hasNextPage=False)
 
 
 class _Change(BaseModel):

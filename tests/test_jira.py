@@ -1163,7 +1163,7 @@ def test_claims_with_a_next_page_and_no_new_cursor_raise(
 def test_claims_page_that_cannot_be_read_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    serve_pages(monkeypatch, {"ok": True, "data": []})
+    serve_pages(monkeypatch, {"ok": True})
 
     with pytest.raises(
         TrackerError,
@@ -2056,3 +2056,47 @@ def test_requeues_count_returns_and_dead_run_requeues_in_one_counter(
     )
 
     assert tracker().requeues("ABC-218", frozenset({"Blocked"})) == 2
+
+
+def last_page(command: str, data: object) -> dict[str, Any]:
+    """An answer of twg 1.3.5 to the last page of a query, which carries no `pageInfo`."""
+    return {"apiVersion": "v2", "command": command, "data": data, "meta": {}}
+
+
+@pytest.mark.parametrize("listed", [[], [item("ABC-1")]], ids=["none", "one"])
+def test_tickets_in_reads_an_answer_without_page_info_as_the_last_page(
+    monkeypatch: pytest.MonkeyPatch, listed: list[dict[str, Any]]
+) -> None:
+    calls = serve_pages(
+        monkeypatch, last_page("jira.workitem.query", {"issues": listed})
+    )
+
+    tickets = tracker().tickets_in("À faire")
+
+    assert [ticket.key for ticket in tickets] == [entry["key"] for entry in listed]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("bare", ["changelog", "comments"])
+def test_claims_read_an_answer_without_page_info_as_the_last_page(
+    monkeypatch: pytest.MonkeyPatch, bare: str
+) -> None:
+    claim = comment(
+        "90",
+        "2020-01-01T00:00:00.000Z",
+        "dev-worker claims this ticket for task task-1",
+    )
+    calls = serve_pages(
+        monkeypatch,
+        last_page("jira.workitem.changelog.query", [])
+        if bare == "changelog"
+        else page([]),
+        last_page("jira.workitem.comment.query", [claim])
+        if bare == "comments"
+        else page([claim]),
+    )
+
+    assert tracker().claims("ABC-218", frozenset({"To Do"})) == (
+        Claim(90, "task-1", datetime(2020, 1, 1, tzinfo=UTC)),
+    )
+    assert len(calls) == 2
