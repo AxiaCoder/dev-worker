@@ -132,7 +132,7 @@ OTEL_METRICS_EXPORTER=otlp
 OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=http/protobuf
 ```
 
-Every `OTEL_*` value of that file reaches the containers, where the agent can read it: a header that carries a token gives one that can only write metrics (see [Metrics](../README.md#metrics)).
+Every `OTEL_*` value of that file reaches the containers, where the agent can read it: when a header carries a token, give the collector one that can only write metrics (see [Metrics](../README.md#metrics)).
 
 ### 8. An instance
 
