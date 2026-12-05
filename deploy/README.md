@@ -124,6 +124,16 @@ sudo systemctl daemon-reload
 sudo systemctl restart dev-worker-docker.service
 ```
 
+The metrics are sent only when `/etc/dev-worker/dev-worker.env` names the collector, and Claude Code sends its own only with the two lines after it as well:
+
+```sh
+OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=<the collector's OTLP metrics URL>
+OTEL_METRICS_EXPORTER=otlp
+OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=http/protobuf
+```
+
+Every `OTEL_*` value of that file reaches the containers, where the agent can read it: when a header carries a token, give the collector one that can only write metrics (see [Metrics](../README.md#metrics)).
+
 ### 8. An instance
 
 An instance is named with lowercase letters, digits and hyphens. Its file goes in `/srv/dev-worker/instances/<instance>.yaml`, its state directory is created beside it at its first wake.
