@@ -145,7 +145,7 @@ A first wake, without waiting for the timer:
 sudo systemctl start dev-worker-wake@<instance>.service
 ```
 
-Adding an instance later is steps 8 and 9's last two lines.
+Adding an instance later is step 8 and step 9's last two lines, once every variable the instance names under `token_env`, `agent_token_env` and `worker_token_env` is in step 5's file: a wake that finds one unset fails. The file is read again at each wake, so nothing needs restarting.
 
 ## What the units confine
 
@@ -156,6 +156,7 @@ Adding an instance later is steps 8 and 9's last two lines.
 | Other daemons | `/run` emptied but the account's Docker socket | — |
 | Network | the Internet; denied: loopback, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, link-local, `fc00::/7` and the other reserved ranges | the same, but loopback, which inside a container is the container's own; the host's loopback is closed to containers by slirp4netns |
 | Names | Cloudflare's resolvers, mounted over `/etc/resolv.conf` | the same |
+| Resources | 2 GB of memory, 256 tasks | 4 GB of memory and 2048 tasks for the daemon and all its containers together, no swap; a drop-in raises them for a heavier build |
 
 One exception is left: the router's own public address, which the Internet reaches too. Seen from inside the local network, some routers answer on it with their own services.
 

@@ -50,5 +50,12 @@ PrivateTmp=yes
 IPAddressDeny=link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 240.0.0.0/4 fc00::/7
 BindReadOnlyPaths=/opt/dev-worker/deploy/resolv.conf:/etc/resolv.conf
 
+# Resources: every container lives in this unit's cgroup, so these bound all of them at
+# once, with the daemon: a run's test suite or a fork bomb cannot starve the machine. Raise
+# them by a drop-in for a project whose build needs more.
+MemoryMax=4G
+MemorySwapMax=0
+TasksMax=2048
+
 [Install]
 WantedBy=multi-user.target
