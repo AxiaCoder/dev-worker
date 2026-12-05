@@ -2100,3 +2100,20 @@ def test_claims_read_an_answer_without_page_info_as_the_last_page(
         Claim(90, "task-1", datetime(2020, 1, 1, tzinfo=UTC)),
     )
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "info",
+    [None, {}, {"hasNextPage": "maybe"}, {"hasNextPage": True, "nextCursor": 7}],
+    ids=["null", "empty", "not-a-bool", "cursor-not-a-string"],
+)
+def test_claims_page_whose_page_info_is_malformed_raises(
+    monkeypatch: pytest.MonkeyPatch, info: object
+) -> None:
+    serve_pages(monkeypatch, {"ok": True, "data": [], "pageInfo": info})
+
+    with pytest.raises(
+        TrackerError,
+        match="the answer of twg to reading the changelog of ABC-218 cannot be read",
+    ):
+        tracker().claims("ABC-218", frozenset({"To Do"}))
