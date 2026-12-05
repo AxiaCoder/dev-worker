@@ -145,7 +145,7 @@ A first wake, without waiting for the timer:
 sudo systemctl start dev-worker-wake@<instance>.service
 ```
 
-Adding an instance later is step 8 and step 9's last two lines, once every variable the instance names under `token_env`, `agent_token_env` and `worker_token_env` is in step 5's file: a wake that finds one unset fails. The file is read again at each wake, so nothing needs restarting.
+Adding an instance later is step 8 and step 9's last two lines, once every variable the instance names under `token_env`, `agent_token_env` and `worker_token_env` is in step 5's file: a wake that finds one unset fails. The file is read again at each wake, so nothing needs restarting. The instances share the Docker daemon's memory and tasks bounds, and their wakes can run at the same time: a heavy build of one can get a container of another killed, so raise the bounds as instances are added.
 
 ## What the units confine
 
