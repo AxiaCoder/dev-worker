@@ -2107,6 +2107,41 @@ def test_a_silent_metrics_endpoint_leaves_the_run_its_output_and_journal(
     assert elapsed < EXPORT_TIMEOUT_SECONDS + 3
 
 
+class ShutdownExporter(RecordingExporter):
+    """A `RecordingExporter` that notes it was shut down."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.shut_down = False
+
+    def shutdown(self, timeout_millis: float = 30_000, **kwargs: Any) -> None:
+        """Note the shutdown."""
+        self.shut_down = True
+
+
+def test_a_mandate_that_raises_still_exports_its_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    instance: Path,
+) -> None:
+    def explode(
+        mandate: MandateInput, resolved: Instance, outcome: Outcome
+    ) -> MandateOutput:
+        raise RuntimeError("boom")
+
+    exporter = ShutdownExporter()
+    monkeypatch.setitem(cli.MANDATES, "deliver_ticket", explode)
+    monkeypatch.setattr(
+        cli, "start_metrics", partial(metrics.start_metrics, exporter=exporter)
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_mandate(monkeypatch, capsysbinary, encode(valid_input()), instance=instance)
+
+    assert exporter.shut_down
+    assert exporter.points("dev_worker.runs") == []
+
+
 @pytest.mark.parametrize(
     ("variable", "service"),
     [
