@@ -1,0 +1,54 @@
+# The rootless Docker daemon of the dev-worker account. Every container a run or a guard
+# review starts runs under it, as dev-worker, never as root: a container escape lands on
+# that account only.
+#
+# A system unit under User=, not the user unit dockerd-rootless-setuptool.sh writes: a
+# user manager does not apply IPAddressDeny=, so the filter below would be ignored there,
+# silently. All container traffic leaves the machine through this unit's processes.
+
+[Unit]
+Description=Rootless Docker daemon of the dev-worker account
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=all
+User=dev-worker
+Group=dev-worker
+RuntimeDirectory=dev-worker-docker
+RuntimeDirectoryMode=0700
+Environment=HOME=/srv/dev-worker
+Environment=XDG_RUNTIME_DIR=/run/dev-worker-docker
+Environment=PATH=/usr/bin:/usr/sbin:/bin:/sbin
+# slirp4netns, not pasta, and the host's loopback out of a container's reach (10.0.2.2).
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=builtin
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=true
+# cgroupfs within the unit's own delegated cgroup: the systemd driver would look for the
+# account's user manager, which a system unit does not have.
+ExecStart=/usr/bin/dockerd-rootless.sh --exec-opt native.cgroupdriver=cgroupfs
+ExecReload=/bin/kill -s HUP $MAINPID
+Delegate=yes
+KillMode=mixed
+TimeoutStartSec=2min
+Restart=on-failure
+RestartSec=10s
+
+# Files: the whole disk read-only but the account's home, where the images live.
+ProtectSystem=strict
+ReadWritePaths=/srv/dev-worker
+ProtectHome=yes
+PrivateTmp=yes
+
+# Network: the Internet, not the local network. The private, link-local and CGNAT ranges
+# are denied, IPv4 and IPv6; the metrics' collector is allowed back by a drop-in naming its
+# address (see deploy/README.md). Loopback stays open: inside a container it is the
+# container's own, and the host's is closed to containers by
+# DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK above. Names are resolved by public
+# resolvers, so that no resolver of the local network is needed.
+IPAddressDeny=link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 240.0.0.0/4 fc00::/7
+BindReadOnlyPaths=/opt/dev-worker/deploy/resolv.conf:/etc/resolv.conf
+
+[Install]
+WantedBy=multi-user.target
