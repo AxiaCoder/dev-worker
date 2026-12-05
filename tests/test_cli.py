@@ -2107,6 +2107,61 @@ def test_a_silent_metrics_endpoint_leaves_the_run_its_output_and_journal(
     assert elapsed < EXPORT_TIMEOUT_SECONDS + 3
 
 
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("OTEL_METRICS_EXEMPLAR_FILTER", "bogus"),
+        ("OTEL_PYTHON_EXPORTER_OTLP_HTTP_METRICS_CREDENTIAL_PROVIDER", "nope"),
+    ],
+)
+def test_metrics_that_cannot_start_leave_the_run_its_output_journal_and_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    instance: Path,
+    collector: str,
+    variable: str,
+    value: str,
+) -> None:
+    monkeypatch.setenv(ENDPOINT_VARIABLE, collector)
+    monkeypatch.setenv(variable, value)
+
+    answer = run_mandate(
+        monkeypatch, capsysbinary, encode(valid_input()), instance=instance
+    )
+
+    assert answer["status"] == "completed"
+    assert answer["errors"] == []
+    assert [line["status"] for line in journal_lines(instance)] == [
+        "running",
+        "completed",
+    ]
+    assert not (instance.with_suffix("") / run_journal.LOCK_FILE).exists()
+    assert Collector.received == []
+
+
+def test_metrics_that_cannot_start_leave_the_wake_its_output_and_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    instance: Path,
+    collector: str,
+) -> None:
+    monkeypatch.setenv(ENDPOINT_VARIABLE, collector)
+    monkeypatch.setenv("OTEL_METRICS_EXEMPLAR_FILTER", "bogus")
+    picked = ticket_on("DEMO-1")
+    list_tickets(monkeypatch, listed=(picked,), answer=picked)
+
+    code, answer = wake(capsysbinary, instance)
+
+    assert code == 0
+    assert answer is not None
+    assert answer["status"] == "completed"
+    assert [line["status"] for line in journal_lines(instance)] == [
+        "running",
+        "completed",
+    ]
+    assert not (instance.with_suffix("") / run_journal.LOCK_FILE).exists()
+
+
 class ShutdownExporter(RecordingExporter):
     """A `RecordingExporter` that notes it was shut down."""
 

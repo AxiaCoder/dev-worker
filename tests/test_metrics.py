@@ -108,6 +108,46 @@ def test_a_failed_export_is_told_on_stderr_and_never_raises(
     )
 
 
+def test_a_failed_record_is_told_on_stderr_and_never_raises(
+    exporter: RecordingExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def broken(self: Counter, *args: object, **kwargs: object) -> None:
+        raise RuntimeError("Counter gone.")
+
+    start_metrics("alpha", exporter)
+    monkeypatch.setattr(Counter, "add", broken)
+    record_run("completed", 1.0)
+    export_metrics()
+    assert capsys.readouterr().err == (
+        "The run could not be recorded in the metrics: Counter gone.\n"
+    )
+
+
+BROKEN_SETTINGS = [
+    ("OTEL_METRICS_EXEMPLAR_FILTER", "bogus"),
+    ("OTEL_PYTHON_EXPORTER_OTLP_HTTP_METRICS_CREDENTIAL_PROVIDER", "nope"),
+]
+
+
+@pytest.mark.parametrize(("variable", "value"), BROKEN_SETTINGS)
+def test_metrics_that_cannot_start_stay_off_told_once_on_stderr_and_never_raise(
+    collector: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    variable: str,
+    value: str,
+) -> None:
+    monkeypatch.setenv(ENDPOINT_VARIABLE, collector)
+    monkeypatch.setenv(variable, value)
+    start_metrics("alpha")
+    record_run("completed", 1.0)
+    export_metrics()
+    assert Collector.received == []
+    assert len(capsys.readouterr().err.splitlines()) == 1
+
+
 def test_the_metrics_reach_the_endpoint_in_otlp(
     collector: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

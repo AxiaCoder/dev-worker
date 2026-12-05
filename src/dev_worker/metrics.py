@@ -98,12 +98,33 @@ def start_metrics(instance: str, exporter: MetricExporter | None = None) -> None
     Every metric carries the attributes `worker`, `instance` and `version` (the
     version of the installed worker). Without an exporter the metrics stay off:
     recording them does nothing. Metrics started before and not exported are dropped.
+    When they cannot be started, they stay off and the failure is told on standard
+    error only. Never raises.
     """
     global _current
+    _current = None
+    try:
+        _current = _started_metrics(instance, exporter)
+    except Exception as error:  # noqa: BLE001
+        _tell(f"The metrics could not be started: {error}")
+
+
+def _tell(message: str) -> None:
+    """Write `message` as one line on standard error, ignoring any failure to write it."""
+    with contextlib.suppress(Exception):
+        sys.stderr.write(f"{message}\n")
+        sys.stderr.flush()
+
+
+def _started_metrics(instance: str, exporter: MetricExporter | None) -> _Metrics | None:
+    """Return the metrics of the instance named `instance`, sent by `exporter` or the
+    one `exporter_from_environment` gives; None without an exporter.
+
+    Raises whatever the OpenTelemetry SDK raises on a bad configuration.
+    """
     chosen = exporter if exporter is not None else exporter_from_environment()
     if chosen is None:
-        _current = None
-        return
+        return None
     reader = PeriodicExportingMetricReader(
         chosen,
         export_interval_millis=math.inf,
@@ -117,7 +138,7 @@ def start_metrics(instance: str, exporter: MetricExporter | None = None) -> None
         shutdown_on_exit=False,
     )
     meter = provider.get_meter("dev_worker")
-    _current = _Metrics(
+    return _Metrics(
         provider=provider,
         runs=meter.create_counter(
             "dev_worker.runs", description="Runs journaled, by their final status."
@@ -131,10 +152,17 @@ def start_metrics(instance: str, exporter: MetricExporter | None = None) -> None
 
 
 def record_run(status: str, seconds: float) -> None:
-    """Count one run ended with `status` and record its duration, in seconds."""
-    if _current is not None:
+    """Count one run ended with `status` and record its duration, in seconds.
+
+    A failure to record is told on standard error only. Never raises.
+    """
+    if _current is None:
+        return
+    try:
         _current.runs.add(1, {"status": status})
         _current.duration.record(seconds, {"status": status})
+    except Exception as error:  # noqa: BLE001
+        _tell(f"The run could not be recorded in the metrics: {error}")
 
 
 def export_metrics() -> None:
@@ -152,6 +180,4 @@ def export_metrics() -> None:
         metrics.provider.force_flush(timeout_millis=EXPORT_TIMEOUT_SECONDS * 1000)
         metrics.provider.shutdown(timeout_millis=EXPORT_TIMEOUT_SECONDS * 1000)
     except Exception as error:  # noqa: BLE001
-        with contextlib.suppress(Exception):
-            sys.stderr.write(f"The metrics could not be exported: {error}\n")
-            sys.stderr.flush()
+        _tell(f"The metrics could not be exported: {error}")
