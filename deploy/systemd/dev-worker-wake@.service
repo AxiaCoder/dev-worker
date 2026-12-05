@@ -1,0 +1,68 @@
+# One wake of the instance named after the "@": the worker reads
+# /srv/dev-worker/instances/<instance>.yaml, takes the first ready ticket, if any, and
+# carries it to the end. Started every 10 minutes by dev-worker-wake@<instance>.timer; a
+# failed wake, exit code 1, starts dev-worker-failed@<instance>.service.
+
+[Unit]
+Description=Wake of the dev-worker instance %i
+Wants=network-online.target
+After=network-online.target dev-worker-docker.service
+Requires=dev-worker-docker.service
+OnFailure=dev-worker-failed@%i.service
+
+[Service]
+Type=oneshot
+User=dev-worker
+Group=dev-worker
+WorkingDirectory=/srv/dev-worker
+EnvironmentFile=/etc/dev-worker/dev-worker.env
+Environment=HOME=/srv/dev-worker
+Environment=PATH=/opt/twg/bin:/usr/bin:/bin
+Environment=DOCKER_HOST=unix:///run/dev-worker-docker/docker.sock
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/dev-worker/.venv/bin/dev-worker wake --instance /srv/dev-worker/instances/%i.yaml
+# Above the 1800 seconds a run may last, for what a wake does around it.
+TimeoutStartSec=45min
+
+# Files: the whole disk read-only but the account's home, the other homes hidden, /run
+# emptied but for the account's own Docker daemon, so that no other daemon's socket (the
+# system Docker, Tailscale, sshd...) can be reached.
+ProtectSystem=strict
+ReadWritePaths=/srv/dev-worker
+ProtectHome=yes
+TemporaryFileSystem=/run:ro
+BindPaths=/run/dev-worker-docker
+PrivateTmp=yes
+UMask=0077
+
+# Privileges, kernel and devices.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+# Network: the Internet, not the local network nor the machine itself. The private,
+# link-local and CGNAT ranges and loopback are denied, IPv4 and IPv6; the metrics' collector
+# is allowed back by a drop-in naming its address (see deploy/README.md). Names are
+# resolved by public resolvers.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=localhost link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 240.0.0.0/4 fc00::/7
+BindReadOnlyPaths=/opt/dev-worker/deploy/resolv.conf:/etc/resolv.conf
+
+# Resources: a wake going astray cannot starve the machine.
+MemoryMax=2G
+MemorySwapMax=0
+TasksMax=256

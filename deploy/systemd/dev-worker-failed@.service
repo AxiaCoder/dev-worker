@@ -1,0 +1,20 @@
+# Posts to a chat webhook that a wake of the instance named after the "@" failed. Started
+# by dev-worker-wake@<instance>.service on failure, under a throwaway user: the webhook
+# reaches it as a credential, never readable by dev-worker.
+
+[Unit]
+Description=Chat post for a failed wake of the dev-worker instance %i
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+LoadCredential=chat-webhook:/etc/dev-worker/chat-webhook.curl
+ExecStart=/usr/bin/curl --config ${CREDENTIALS_DIRECTORY}/chat-webhook --fail --silent --show-error --max-time 30 --header "Content-Type: application/json" --data-raw "{\"text\":\"The dev-worker wake of the instance %i failed on %H. Read it with: sudo journalctl -u dev-worker-wake@%i\"}"
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

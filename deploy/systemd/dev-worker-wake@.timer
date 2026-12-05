@@ -1,0 +1,13 @@
+# Starts dev-worker-wake@<instance>.service every 10 minutes. A wake still running when the
+# next one is due is not doubled: systemd starts a running service only once.
+
+[Unit]
+Description=Wake of the dev-worker instance %i every 10 minutes
+
+[Timer]
+OnCalendar=*:0/10
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
