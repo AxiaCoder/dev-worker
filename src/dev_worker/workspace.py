@@ -252,11 +252,11 @@ class Workspace:
 
         First, every change, untracked files included, goes into one commit with
         `RESCUE_MESSAGE`, authored and committed by `identity`, unsigned, with every
-        hook turned off for the `git add` and the `git commit`; nothing is committed when there is no change. Then the worktree's
-        HEAD is fetched into the mirror's local `branch`, served from a second container
-        mounting the worktree read only, and pushed to `refs/heads/<branch>` on the
-        remote, never forced, only when it holds commits the remote's default branch
-        lacks.
+        hook turned off for the `git add` and the `git commit`; nothing is committed
+        when there is no change. Then the worktree's HEAD is fetched into the mirror's
+        local `branch`, served from a second container mounting the worktree read only,
+        and pushed to `refs/heads/<branch>` on the remote, never forced, only when it
+        holds commits the remote's default branch lacks.
 
         Neither the containers nor docker receive any variable named in `hidden`, nor
         `GH_TOKEN`, `GITHUB_TOKEN` or the repository's token variables. Raises
