@@ -8,7 +8,8 @@ it ends. The container runs Claude Code headless on the ticket (see `agent_comma
 on the review of a change (see `review_command`); what
 it writes to stdout and its exit code are handed back (see `ContainerExit`). It
 receives no environment variable but those the run names, whose values never appear on
-the docker command line. The container is named, so that a run reaching its duration ceiling, or
+the docker command line. A rescue also runs git in disposable tool containers of the same
+image, with no network and no token (see `Container.tool_command`). The container is named, so that a run reaching its duration ceiling, or
 interrupted, can remove it by force: created before it is started, it exists by then,
 and once removed it can no longer start. It is labelled
 `OWNER_LABEL` with the instance that started it, so that the running containers of an
@@ -43,6 +44,12 @@ AGENT_PROGRAM = "claude"
 NAME_PREFIX = "dev-worker-"
 OWNER_LABEL = "dev-worker.instance"
 DOCKER_FAILURE_CODES = (125, 126, 127)
+MISSING_COMMAND_CODE = 127
+SAFE_DIRECTORY_SETTINGS = (
+    "GIT_CONFIG_COUNT=1",
+    "GIT_CONFIG_KEY_0=safe.directory",
+    f"GIT_CONFIG_VALUE_0={WORKDIR}",
+)
 REVIEWER_AGENT = "atelier:reviewer"
 DEFECT_FIELDS = ("file", "line", "summary")
 MAX_STOP_CHARS = 16_000
@@ -453,6 +460,87 @@ class Container:
                 )
             raise
         return ContainerExit(done.returncode, done.stdout, done.stderr)
+
+    def tool_command(self, mount: Path, readonly: bool = False) -> list[str]:
+        """Return the docker command line, short of the command run inside, of a disposable tool container.
+
+        The container is removed once it ends, keeps its stdin open, has no network,
+        is named and labelled with the owner (see `running`), mounts only `mount`, at
+        `WORKDIR`, read only when `readonly` is true, works in `WORKDIR`, and receives
+        no environment variable but `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and
+        `GIT_CONFIG_VALUE_0`, which mark `WORKDIR` as a git `safe.directory`, their
+        values written on the command line. The command to run inside is to be appended.
+        """
+        return [
+            *self._command,
+            "run",
+            "--rm",
+            "--interactive",
+            "--network",
+            "none",
+            "--name",
+            f"{NAME_PREFIX}{uuid.uuid4().hex}",
+            "--label",
+            f"{OWNER_LABEL}={self._owner}",
+            "--mount",
+            mount_option(mount, readonly=readonly),
+            "--workdir",
+            WORKDIR,
+            *(
+                option
+                for setting in SAFE_DIRECTORY_SETTINGS
+                for option in ("--env", setting)
+            ),
+            self._image,
+        ]
+
+    def run_tool(
+        self,
+        mount: Path,
+        command: Sequence[str],
+        timeout: float,
+        environment: Mapping[str, str],
+    ) -> str:
+        """Run `command` in a disposable tool container mounting `mount` (see `tool_command`) and return its stdout.
+
+        Docker itself is given `environment` as its whole environment, never the
+        worker's. `timeout` bounds the run, in seconds; a container still there then is
+        removed by force. Raises `ContainerError` when docker cannot be started, the
+        timeout runs out, the image has no `command[0]` to run (exit code 127), or
+        the container exits nonzero.
+        """
+        arguments = self.tool_command(mount)
+        name = arguments[arguments.index("--name") + 1]
+        action = f"running {command[0]} in the container {name}"
+        try:
+            done = subprocess.run(
+                [*arguments, *command],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=timeout,
+                env=dict(environment),
+            )
+        except subprocess.TimeoutExpired:
+            self._remove_at_ceiling(
+                name, f"the container {name} did not end within {timeout:g} seconds"
+            )
+        except OSError as error:
+            reason = error.strerror or type(error).__name__
+            raise ContainerError(f"docker could not be started: {reason}") from None
+        if done.returncode == MISSING_COMMAND_CODE:
+            raise ContainerError(
+                f"the image {self._image} cannot run {command[0]}: "
+                f"{failure_reason(done)}"
+            )
+        if done.returncode != 0:
+            raise ContainerError(
+                f"docker failed while {action}: {failure_reason(done)}"
+            )
+        return done.stdout
 
     def running(self) -> list[str]:
         """Return the names of the containers of the owner still running, in Docker's order.
