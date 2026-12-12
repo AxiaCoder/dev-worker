@@ -674,6 +674,7 @@ def test_rescue_commits_and_fetches_in_containers_without_any_token(
     [fetch] = [call for call in calls if "fetch" in call[0]]
     assert not tokens & set(fetch[1])
     assert fetch[0][-2].startswith("ext::")
+    assert fetch[0][fetch[0].index("fetch.fsckObjects=true") - 1] == "-c"
     for arguments, _ in calls:
         if arguments[0] == "git":
             assert str(path) not in arguments
@@ -743,6 +744,41 @@ def test_rescue_commits_past_a_hook_that_refuses_every_commit(
     hook.parent.mkdir(exist_ok=True)
     hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
     hook.chmod(0o755)
+    (path / "left.txt").write_text("left", encoding="utf-8")
+
+    space.rescue(BRANCH, IDENTITY, docker)
+
+    assert git("-C", path, "status", "--porcelain") == ""
+    assert remote_branch(remote) == git("-C", path, "rev-parse", "HEAD")
+
+
+def test_rescue_commits_past_a_refusing_prepare_commit_msg_hook(
+    space: Workspace, remote: Path, docker: Container
+) -> None:
+    space.refresh()
+    path = space.open(BRANCH, IDENTITY)
+    hook = path / ".git" / "hooks" / "prepare-commit-msg"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
+    hook.chmod(0o755)
+    (path / "left.txt").write_text("left", encoding="utf-8")
+
+    space.rescue(BRANCH, IDENTITY, docker)
+
+    assert git("-C", path, "status", "--porcelain") == ""
+    assert remote_branch(remote) == git("-C", path, "rev-parse", "HEAD")
+
+
+def test_rescue_commits_past_a_refusing_hook_in_a_configured_hooks_directory(
+    space: Workspace, remote: Path, docker: Container
+) -> None:
+    space.refresh()
+    path = space.open(BRANCH, IDENTITY)
+    hook = path / "planted-hooks" / "prepare-commit-msg"
+    hook.parent.mkdir()
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
+    hook.chmod(0o755)
+    git("-C", path, "config", "core.hooksPath", "planted-hooks")
     (path / "left.txt").write_text("left", encoding="utf-8")
 
     space.rescue(BRANCH, IDENTITY, docker)

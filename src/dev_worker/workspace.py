@@ -33,8 +33,9 @@ DEFAULT_BRANCH_REF = f"refs/remotes/{REMOTE}/HEAD"
 CREDENTIAL_HELPER = "!gh auth git-credential"
 RESCUE_MESSAGE = "chore: rescue of the work the run left uncommitted"
 RESCUE_SCRIPT = (
-    "git add --all && if git diff --cached --quiet; then exit 0; fi && "
-    'exec git -c user.name="$1" -c user.email="$2" '
+    "git -c core.hooksPath=/dev/null add --all && "
+    "if git diff --cached --quiet; then exit 0; fi && "
+    'exec git -c core.hooksPath=/dev/null -c user.name="$1" -c user.email="$2" '
     'commit --quiet --no-verify --no-gpg-sign --message "$3"'
 )
 TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN")
@@ -250,8 +251,8 @@ class Workspace:
         runs there.
 
         First, every change, untracked files included, goes into one commit with
-        `RESCUE_MESSAGE`, authored and committed by `identity`, unsigned and without the
-        commit hooks; nothing is committed when there is no change. Then the worktree's
+        `RESCUE_MESSAGE`, authored and committed by `identity`, unsigned, with every
+        hook turned off for the `git add` and the `git commit`; nothing is committed when there is no change. Then the worktree's
         HEAD is fetched into the mirror's local `branch`, served from a second container
         mounting the worktree read only, and pushed to `refs/heads/<branch>` on the
         remote, never forced, only when it holds commits the remote's default branch
@@ -294,6 +295,8 @@ class Workspace:
                 "credential.helper=",
                 "-c",
                 "protocol.ext.allow=always",
+                "-c",
+                "fetch.fsckObjects=true",
                 "-C",
                 str(self.mirror),
                 "fetch",
