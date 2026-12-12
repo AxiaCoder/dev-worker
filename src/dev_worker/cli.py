@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from importlib.resources import as_file, files
 from pathlib import Path
-from typing import assert_never
+from typing import assert_never, get_args
 
 from pydantic import ValidationError
 
@@ -1201,16 +1201,33 @@ def rescue_worktree(
 ) -> str | None:
     """Rescue the work in the worktree of `workspace` on `branch`; return why it failed, or None.
 
-    The rescue commits with the git identity of `instance` (see `Workspace.rescue`). It
-    fails while a container of the instance kept in `directory` is running, or when
-    Docker cannot tell (see `Container.check_none_running`).
+    The rescue commits with the git identity of `instance`, in disposable containers
+    of its image that receive none of the variables `secret_variables` names (see
+    `Workspace.rescue`). It fails while a container of the instance kept in `directory`
+    is running, or when Docker cannot tell (see `Container.check_none_running`).
     """
     try:
-        make_container(instance.container.image, directory).check_none_running()
-        workspace.rescue(branch, instance.git)
+        container = make_container(instance.container.image, directory)
+        container.check_none_running()
+        workspace.rescue(branch, instance.git, container, secret_variables(instance))
     except (ContainerError, WorkspaceError) as error:
         return f"The work of the run cannot be rescued, its worktree is kept: {error}"
     return None
+
+
+def secret_variables(instance: Instance) -> tuple[str, ...]:
+    """Return the names of the variables of the worker's environment that hold a credential of `instance`.
+
+    They are its tracker, repository and agent token variables, and the variables Claude
+    Code reads an agent credential from.
+    """
+    return (
+        instance.tracker.token_env,
+        instance.repository.agent_token_env,
+        instance.repository.worker_token_env,
+        instance.agent.token_env,
+        *(agent_credential(provider)[0] for provider in get_args(Provider)),
+    )
 
 
 def close_worktree(workspace: Workspace, branch: str) -> str | None:
@@ -1228,9 +1245,10 @@ def rescue_left_worktree(instance: Instance, directory: Path) -> str | None:
     When no worktree is left, the local branches earlier runs left in the mirror are
     deleted when the remote holds their tip, and kept otherwise (see
     `Workspace.drop_left_branches`). Otherwise the branch of the worktree is read from
-    the mirror's record of it (see `Workspace.left_branch`), the containers of the
-    instance still running are killed (see `Container.kill_running`), the mirror is
-    refreshed, and the worktree is ended as a run ends its own (see `end_worktree`).
+    the file `worktree.branch` of the instance directory, outside the worktree (see
+    `Workspace.left_branch`), the containers of the instance still running are killed
+    (see `Container.kill_running`), the mirror is refreshed, and the worktree is ended
+    as a run ends its own (see `end_worktree`).
     """
     workspace = make_workspace(instance.repository, directory)
     try:
@@ -1265,8 +1283,11 @@ def container_environment(instance: Instance, name: str) -> dict[str, str] | str
     They are the agent credential, `GH_TOKEN` and `TWG_TOKEN`, holding the values, read
     now, of the variables `agent.token_env`, `repository.agent_token_env` and
     `tracker.token_env` name; the worker's repository token is never among them. Then
-    `TWG_SITE` and `TWG_USER`, the tracker site and account, and `IS_SANDBOX` set to `1`,
-    which lets Claude Code run in `bypassPermissions` mode as root. The agent credential is
+    `TWG_SITE` and `TWG_USER`, the tracker site and account, `IS_SANDBOX` set to `1`,
+    which lets Claude Code run in `bypassPermissions` mode as root, and
+    `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`, which mark `WORKDIR`
+    as a git `safe.directory` so that git works in the mounted worktree owned by
+    another user. The agent credential is
     `CLAUDE_CODE_OAUTH_TOKEN` for the `subscription` provider and `ANTHROPIC_API_KEY` for
     `api_key`. When `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set, they also hold every
     `OTEL_*` variable of the worker's environment, `CLAUDE_CODE_ENABLE_TELEMETRY` set to
@@ -1287,6 +1308,9 @@ def container_environment(instance: Instance, name: str) -> dict[str, str] | str
     environment["TWG_SITE"] = instance.tracker.site
     environment["TWG_USER"] = instance.tracker.user
     environment["IS_SANDBOX"] = "1"
+    environment["GIT_CONFIG_COUNT"] = "1"
+    environment["GIT_CONFIG_KEY_0"] = "safe.directory"
+    environment["GIT_CONFIG_VALUE_0"] = WORKDIR
     return environment | telemetry_environment(name)
 
 
@@ -1601,7 +1625,7 @@ def run_in_worktree(
     workspace = make_workspace(instance.repository, directory)
     try:
         workspace.refresh()
-        workspace.open(branch)
+        workspace.open(branch, instance.git, secret_variables(instance))
     except WorkspaceError as error:
         reason = f"The worktree cannot be prepared: {error}"
         return failed(mandate.task_id, reason), reason, True

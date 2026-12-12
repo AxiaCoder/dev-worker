@@ -18,10 +18,22 @@ The state is written before the call is recorded.
 
 When `FAKE_DOCKER_ENV_PROBE` names a file, `create` writes to it, as a JSON object, the
 value it inherited of each variable named by an `--env` option.
+
+When `FAKE_DOCKER_EXEC` is set, `run` plays the container itself once recorded: it runs
+the command following the image on the host, each mount target replaced by its source
+in its arguments and its working directory, its stdin and stdout passed through, and
+exits with its code. The command receives the variables its `--env NAME=VALUE` options
+set, `FAKE_DOCKER_INSIDE` set to `1`, and from the fake's own environment only `PATH`,
+`SYSTEMROOT`, `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM`. When `FAKE_DOCKER_RUN_ENV`
+names a file, each `run` appends to it, as a JSON line, the names of the variables the
+fake itself inherited.
 """
 
+import csv
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -90,6 +102,56 @@ def finish(state: Path, arguments: list[str]) -> None:
     save(state, containers)
 
 
+VALUED_OPTIONS = ("--name", "--label", "--mount", "--workdir", "--env", "--network")
+PASSED_VARIABLES = ("PATH", "SYSTEMROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")
+
+
+def shell() -> str:
+    """Return the path of `sh`, the one Git for Windows ships when none is on the `PATH`."""
+    found = shutil.which("sh")
+    if found:
+        return found
+    exec_path = subprocess.run(
+        ["git", "--exec-path"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    return str(Path(exec_path).parents[2] / "bin" / "sh.exe")
+
+
+def execute(arguments: list[str]) -> int:
+    """Play the container of the `run` call `arguments` on the host; return its exit code."""
+    mounts: dict[str, str] = {}
+    environment = {
+        name: os.environ[name] for name in PASSED_VARIABLES if name in os.environ
+    }
+    workdir = "/"
+    index = 1
+    while arguments[index].startswith("-"):
+        option = arguments[index]
+        if option not in VALUED_OPTIONS:
+            index += 1
+            continue
+        value = arguments[index + 1]
+        index += 2
+        if option == "--mount":
+            fields: dict[str, str] = {}
+            for field in next(csv.reader([value])):
+                key, _, setting = field.partition("=")
+                fields[key] = setting
+            mounts[fields["target"]] = fields["source"]
+        elif option == "--workdir":
+            workdir = value
+        elif option == "--env":
+            name, _, setting = value.partition("=")
+            environment[name] = setting
+    command = [mounts.get(argument, argument) for argument in arguments[index + 1 :]]
+    if command[0] == "sh":
+        command[0] = shell()
+    environment["FAKE_DOCKER_INSIDE"] = "1"
+    return subprocess.run(
+        command, cwd=mounts.get(workdir, workdir), env=environment, check=False
+    ).returncode
+
+
 def main() -> int:
     """Record the call, write the canned answer of its subcommand, and return its exit code."""
     arguments = sys.argv[1:]
@@ -116,6 +178,13 @@ def main() -> int:
     if failure:
         sys.stderr.buffer.write(f"Error response from daemon: {failure}\n".encode())
         return 1
+    if arguments[0] == "run":
+        inherited = os.environ.get("FAKE_DOCKER_RUN_ENV")
+        if inherited:
+            with Path(inherited).open("a", encoding="utf-8") as file:
+                file.write(json.dumps(sorted(os.environ)) + "\n")
+        if os.environ.get("FAKE_DOCKER_EXEC"):
+            return execute(arguments)
     rank = sum(call[0] == arguments[0] for call in earlier)
     prefix = f"FAKE_DOCKER_{arguments[0].upper()}_"
 

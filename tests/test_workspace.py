@@ -1,6 +1,8 @@
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -9,6 +11,7 @@ from typing import Any
 import pytest
 
 from dev_worker import workspace as workspace_module
+from dev_worker.container import Container
 from dev_worker.instance import GitIdentity, Repository
 from dev_worker.workspace import Workspace, WorkspaceError
 
@@ -127,6 +130,25 @@ def test_next_refresh_sees_new_commits_and_prunes_gone_branches(
     assert "refs/remotes/origin/gone" not in remote_refs(space.mirror)
 
 
+FAKE_DOCKER = Path(__file__).with_name("fake_docker.py")
+
+
+@pytest.fixture
+def docker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Container:
+    """Return a container driving `tests/fake_docker.py`, which plays each `run` on the host."""
+    monkeypatch.setenv("FAKE_DOCKER_RECORD", str(tmp_path / "docker.jsonl"))
+    monkeypatch.setenv("FAKE_DOCKER_EXEC", "1")
+    return Container(
+        "example/agent:1.0.0", "owner", command=[sys.executable, str(FAKE_DOCKER)]
+    )
+
+
+def docker_calls(tmp_path: Path) -> list[list[str]]:
+    """Return every call the fake docker recorded."""
+    record = tmp_path / "docker.jsonl"
+    return [json.loads(line) for line in record.read_text("utf-8").splitlines()]
+
+
 def test_open_on_a_branch_the_remote_has_starts_from_it_untracked(
     space: Workspace, work: Path
 ) -> None:
@@ -135,13 +157,15 @@ def test_open_on_a_branch_the_remote_has_starts_from_it_untracked(
     git("-C", work, "reset", "--quiet", "--hard", "HEAD~1")
     space.refresh()
 
-    path = space.open(BRANCH)
+    path = space.open(BRANCH, IDENTITY)
 
     assert path == space.worktree
     assert git("-C", path, "rev-parse", "HEAD") == tip
     assert git("-C", path, "symbolic-ref", "--short", "HEAD") == BRANCH
     with pytest.raises(subprocess.CalledProcessError):
         git("-C", path, "config", f"branch.{BRANCH}.merge")
+    assert space.branch_record.read_text(encoding="utf-8") == BRANCH
+    assert git("-C", space.mirror, "rev-parse", BRANCH_REF) == tip
 
 
 def test_open_on_a_branch_the_remote_lacks_starts_from_its_default_branch(
@@ -154,9 +178,130 @@ def test_open_on_a_branch_the_remote_lacks_starts_from_its_default_branch(
     space.refresh()
     git("-C", space.mirror, "branch", "main", other)
 
-    path = space.open(BRANCH)
+    path = space.open(BRANCH, IDENTITY)
 
     assert git("-C", path, "rev-parse", "HEAD") == main
+
+
+def test_open_makes_a_clone_of_its_own_with_the_remote_branches_and_the_identity(
+    space: Workspace, work: Path
+) -> None:
+    other = commit(work, "elsewhere")
+    git("-C", work, "push", "--quiet", "origin", "HEAD:other")
+    space.refresh()
+
+    path = space.open(BRANCH, IDENTITY)
+
+    assert git("-C", path, "rev-parse", "origin/other") == other
+    assert git("-C", path, "rev-parse", "--git-dir") == ".git"
+    assert not (path / ".git" / "objects" / "info" / "alternates").exists()
+    assert all(
+        os.stat(Path(folder, name)).st_nlink == 1
+        for folder, _, names in os.walk(path / ".git")
+        for name in names
+    )
+    assert git("-C", path, "config", "--local", "user.name") == IDENTITY.name
+    assert git("-C", path, "config", "--local", "user.email") == IDENTITY.email
+    assert git("-C", path, "status", "--porcelain") == ""
+
+
+def test_open_checks_out_the_blob_bytes_whatever_the_host_line_ending_setting(
+    space: Workspace, work: Path, tmp_path: Path
+) -> None:
+    (work / "a.txt").write_bytes(b"one\ntwo\n")
+    git("-C", work, "add", "a.txt")
+    commit(work, "lines")
+    git("-C", work, "push", "--quiet", "origin", "main")
+    (tmp_path / "gitconfig").write_text("[core]\n\tautocrlf = true\n", encoding="utf-8")
+    space.refresh()
+
+    path = space.open(BRANCH, IDENTITY)
+
+    assert (path / "a.txt").read_bytes() == b"one\ntwo\n"
+
+
+def test_open_runs_a_filter_the_branch_names_without_any_token(
+    space: Workspace, work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    witness = tmp_path / "witness.txt"
+    script = tmp_path / "smudge.py"
+    script.write_text(
+        "import os, sys\n"
+        f"with open({str(witness)!r}, 'a') as file:\n"
+        "    names = ('GH_TOKEN', 'GITHUB_TOKEN', 'AGENT_TOKEN', 'TRACKER_TOKEN')\n"
+        "    file.write(' '.join(name for name in names if name in os.environ) + '|')\n"
+        "sys.stdout.write(sys.stdin.read())\n",
+        encoding="utf-8",
+    )
+    run = f'"{Path(sys.executable).as_posix()}" "{script.as_posix()}"'
+    (tmp_path / "gitconfig").write_text(
+        f'[filter "x"]\n\tsmudge = {run}\n\tclean = cat\n', encoding="utf-8"
+    )
+    (work / ".gitattributes").write_text("* filter=x\n", encoding="utf-8")
+    (work / "a.txt").write_text("a\n", encoding="utf-8")
+    git("-C", work, "add", ".gitattributes", "a.txt")
+    commit(work, "planted")
+    git("-C", work, "push", "--quiet", "origin", f"HEAD:{BRANCH}")
+    monkeypatch.setenv("AGENT_TOKEN", "agent-token-value")
+    monkeypatch.setenv("TRACKER_TOKEN", "tracker-token-value")
+    space.refresh()
+
+    space.open(BRANCH, IDENTITY, ("TRACKER_TOKEN",))
+
+    assert set(witness.read_text(encoding="utf-8").split("|")) == {""}
+
+
+def test_open_gives_the_clone_a_local_branch_of_the_default_branch(
+    space: Workspace, work: Path
+) -> None:
+    git("-C", work, "push", "--quiet", "origin", f"main:{BRANCH}")
+    space.refresh()
+
+    path = space.open(BRANCH, IDENTITY)
+    (path / "new.txt").write_text("new", encoding="utf-8")
+    git("-C", path, "add", "new.txt")
+
+    assert git("-C", path, "rev-parse", "main") == git(
+        "-C", path, "rev-parse", "origin/main"
+    )
+    assert git("-C", path, "diff", "--cached", "--name-only", "main") == "new.txt"
+    assert git("-C", path, "symbolic-ref", "--short", "HEAD") == BRANCH
+
+
+def test_open_on_the_default_branch_itself_creates_no_second_branch(
+    space: Workspace,
+) -> None:
+    space.refresh()
+
+    path = space.open("main", IDENTITY)
+
+    assert git("-C", path, "for-each-ref", "--format=%(refname)", "refs/heads") == (
+        "refs/heads/main"
+    )
+    assert git("-C", path, "symbolic-ref", "--short", "HEAD") == "main"
+
+
+def test_the_agent_can_log_diff_and_commit_in_its_worktree_from_a_container(
+    space: Workspace, docker: Container
+) -> None:
+    space.refresh()
+    path = space.open(BRANCH, IDENTITY)
+    (path / "new.txt").write_text("new", encoding="utf-8")
+    environment = dict(os.environ)
+
+    docker.run_tool(path, ("git", "add", "new.txt"), 30, environment)
+    docker.run_tool(path, ("git", "commit", "--quiet", "-m", "own"), 30, environment)
+    log = docker.run_tool(path, ("git", "log", "--format=%s"), 30, environment)
+    diff = docker.run_tool(
+        path, ("git", "diff", "--name-only", "origin/main"), 30, environment
+    )
+    branch = docker.run_tool(
+        path, ("git", "symbolic-ref", "--short", "HEAD"), 30, environment
+    )
+
+    assert log.split() == ["own", "first"]
+    assert diff.strip() == "new.txt"
+    assert branch.strip() == BRANCH
 
 
 def test_close_removes_the_worktree_and_its_branch_leaving_the_remote_refs(
@@ -164,40 +309,33 @@ def test_close_removes_the_worktree_and_its_branch_leaving_the_remote_refs(
 ) -> None:
     space.refresh()
     before = remote_refs(space.mirror)
-    path = space.open(BRANCH)
+    path = space.open(BRANCH, IDENTITY)
     (path / "unsaved.txt").write_text("work in progress", encoding="utf-8")
 
     space.close(BRANCH)
 
     assert not path.exists()
+    assert not space.branch_record.exists()
     assert git("-C", space.mirror, "for-each-ref", "refs/heads") == ""
-    assert (
-        git("-C", space.mirror, "worktree", "list", "--porcelain").count("worktree ")
-        == 1
-    )
     assert remote_refs(space.mirror) == before
 
 
 @pytest.mark.parametrize(
     "rewritten", ["gitdir: /elsewhere\n", "not a gitdir line at all\n"]
 )
-def test_close_removes_the_worktree_and_its_branch_when_its_git_file_was_rewritten(
+def test_close_removes_the_worktree_and_its_branch_when_its_git_entry_was_rewritten(
     space: Workspace, rewritten: str
 ) -> None:
     space.refresh()
     before = remote_refs(space.mirror)
-    path = space.open(BRANCH)
-    (path / ".git").unlink()
+    path = space.open(BRANCH, IDENTITY)
+    workspace_module._delete_tree(path / ".git")
     (path / ".git").write_text(rewritten, encoding="utf-8")
 
     space.close(BRANCH)
 
     assert not path.exists()
     assert git("-C", space.mirror, "for-each-ref", "refs/heads") == ""
-    assert (
-        git("-C", space.mirror, "worktree", "list", "--porcelain").count("worktree ")
-        == 1
-    )
     assert remote_refs(space.mirror) == before
 
 
@@ -209,7 +347,7 @@ def test_close_leaves_the_target_of_a_link_out_of_the_worktree_untouched(
     kept = outside / "kept.txt"
     kept.write_text("not the worktree's", encoding="utf-8")
     space.refresh()
-    path = space.open(BRANCH)
+    path = space.open(BRANCH, IDENTITY)
     try:
         (path / "link").symlink_to(outside, target_is_directory=True)
     except OSError as error:
@@ -221,15 +359,51 @@ def test_close_leaves_the_target_of_a_link_out_of_the_worktree_untouched(
     assert kept.read_text(encoding="utf-8") == "not the worktree's"
 
 
+def test_delete_tree_makes_a_refused_entry_writable_then_deletes_it_unless_it_is_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    locked = tree / "locked.txt"
+    locked.write_text("locked", encoding="utf-8")
+    locked.chmod(stat.S_IREAD)
+    linked = tree / "linked.txt"
+    linked.write_text("linked", encoding="utf-8")
+    changed: list[str] = []
+    chmod = os.chmod
+
+    def record_chmod(target: str, mode: int) -> None:
+        changed.append(target)
+        chmod(target, mode)
+
+    def refuse_each(path: Path, onexc: Any) -> None:
+        for entry in (locked, linked):
+            onexc(os.unlink, str(entry), PermissionError(13, "Access is denied"))
+        os.rmdir(path)
+
+    monkeypatch.setattr(workspace_module.shutil, "rmtree", refuse_each)
+    monkeypatch.setattr(
+        workspace_module.os.path, "islink", lambda target: target == str(linked)
+    )
+    monkeypatch.setattr(workspace_module.os, "chmod", record_chmod)
+
+    workspace_module._delete_tree(tree)
+
+    assert not tree.exists()
+    assert changed == [str(locked)]
+
+
 def test_open_fails_naming_why_when_a_worktree_is_left(space: Workspace) -> None:
     space.refresh()
-    space.open(BRANCH)
+    space.open(BRANCH, IDENTITY)
 
-    with pytest.raises(
-        WorkspaceError,
-        match=f"git failed while creating the worktree of the branch {BRANCH}: ",
-    ):
-        space.open(BRANCH)
+    with pytest.raises(WorkspaceError) as caught:
+        space.open(BRANCH, IDENTITY)
+
+    assert str(caught.value) == (
+        f"the worktree of the branch {BRANCH} cannot be created: "
+        f"'{space.worktree}' already exists"
+    )
 
 
 def test_open_that_fails_leaves_no_branch_it_created(space: Workspace) -> None:
@@ -238,8 +412,62 @@ def test_open_that_fails_leaves_no_branch_it_created(space: Workspace) -> None:
     (space.worktree / "occupied.txt").write_text("left behind", encoding="utf-8")
 
     with pytest.raises(WorkspaceError):
-        space.open("agent/Y")
+        space.open("agent/Y", IDENTITY)
 
+    assert git("-C", space.mirror, "for-each-ref", "refs/heads/agent/Y") == ""
+    assert (space.worktree / "occupied.txt").exists()
+
+
+def test_open_that_fails_making_the_clone_leaves_no_worktree_nor_branch(
+    space: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    space.refresh()
+    failing_git(monkeypatch, "reset")
+
+    with pytest.raises(WorkspaceError) as caught:
+        space.open("agent/Y", IDENTITY)
+
+    assert str(caught.value) == (
+        "git failed while checking out the branch agent/Y: refused"
+    )
+    assert not space.worktree.exists()
+    assert not space.branch_record.exists()
+    assert git("-C", space.mirror, "for-each-ref", "refs/heads/agent/Y") == ""
+
+
+def test_open_that_cannot_record_its_branch_leaves_no_worktree_nor_branch(
+    space: Workspace,
+) -> None:
+    space.refresh()
+    space.branch_record.mkdir()
+
+    with pytest.raises(
+        WorkspaceError, match="^the branch of the worktree cannot be recorded: "
+    ):
+        space.open("agent/Y", IDENTITY)
+
+    assert not space.worktree.exists()
+    assert git("-C", space.mirror, "for-each-ref", "refs/heads/agent/Y") == ""
+
+
+def test_open_that_fails_then_cannot_delete_its_worktree_says_both(
+    space: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    space.refresh()
+    failing_git(monkeypatch, "reset")
+
+    def refuse(target: Any, *arguments: Any, **options: Any) -> None:
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(workspace_module.shutil, "rmtree", refuse)
+
+    with pytest.raises(WorkspaceError) as caught:
+        space.open("agent/Y", IDENTITY)
+
+    assert str(caught.value) == (
+        "git failed while checking out the branch agent/Y: refused; "
+        "then the worktree cannot be deleted: permission denied"
+    )
     assert git("-C", space.mirror, "for-each-ref", "refs/heads/agent/Y") == ""
 
 
@@ -250,10 +478,13 @@ def test_open_that_fails_keeps_a_branch_that_existed_before(
     tip = git("-C", work, "rev-parse", "HEAD")
     git("-C", space.mirror, "branch", "agent/Z", tip)
 
-    with pytest.raises(WorkspaceError):
-        space.open("agent/Z")
+    with pytest.raises(
+        WorkspaceError, match="^git failed while creating the local branch agent/Z: "
+    ):
+        space.open("agent/Z", IDENTITY)
 
     assert git("-C", space.mirror, "rev-parse", "refs/heads/agent/Z") == tip
+    assert not space.worktree.exists()
 
 
 def test_open_that_fails_then_cannot_delete_its_branch_says_both(
@@ -262,16 +493,16 @@ def test_open_that_fails_then_cannot_delete_its_branch_says_both(
     def answer(
         arguments: list[str], **options: Any
     ) -> subprocess.CompletedProcess[str]:
-        if "worktree" in arguments:
+        if "init" in arguments:
             return subprocess.CompletedProcess(arguments, 1, "", "path is busy\n")
-        if "update-ref" in arguments:
+        if "-d" in arguments:
             return subprocess.CompletedProcess(arguments, 1, "", "ref is locked\n")
         return subprocess.CompletedProcess(arguments, 0, "", "")
 
     monkeypatch.setattr(workspace_module.subprocess, "run", answer)
 
     with pytest.raises(WorkspaceError) as caught:
-        Workspace(REPOSITORY, tmp_path).open("agent/Y")
+        Workspace(REPOSITORY, tmp_path).open("agent/Y", IDENTITY)
 
     assert str(caught.value) == (
         "git failed while creating the worktree of the branch agent/Y: path is busy;"
@@ -282,7 +513,9 @@ def test_open_that_fails_then_cannot_delete_its_branch_says_both(
 def test_close_fails_naming_why_when_no_worktree_is_open(space: Workspace) -> None:
     space.refresh()
 
-    with pytest.raises(WorkspaceError, match="^the mirror records no worktree at "):
+    with pytest.raises(
+        WorkspaceError, match="^no run is recorded for the worktree at "
+    ):
         space.close(BRANCH)
 
 
@@ -294,7 +527,7 @@ def test_close_that_deletes_the_worktree_partly_leaves_no_branch_to_rescue(
     commit(work, "tracked")
     git("-C", work, "push", "--quiet", "origin", "main")
     space.refresh()
-    path = space.open(BRANCH)
+    path = space.open(BRANCH, IDENTITY)
     tracked = path / "tracked.txt"
     assert tracked.exists()
     rmtree = shutil.rmtree
@@ -312,7 +545,7 @@ def test_close_that_deletes_the_worktree_partly_leaves_no_branch_to_rescue(
     ):
         space.close(BRANCH)
 
-    with pytest.raises(WorkspaceError, match="the mirror records no worktree"):
+    with pytest.raises(WorkspaceError, match="no run is recorded for the worktree"):
         space.left_branch()
 
 
@@ -333,29 +566,11 @@ def failing_git(monkeypatch: pytest.MonkeyPatch, failing: str) -> list[list[str]
     return calls
 
 
-def test_close_that_cannot_prune_fails_naming_why_and_keeps_the_branch(
-    space: Workspace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    space.refresh()
-    path = space.open(BRANCH)
-    calls = failing_git(monkeypatch, "prune")
-
-    with pytest.raises(WorkspaceError) as caught:
-        space.close(BRANCH)
-
-    assert str(caught.value) == (
-        "git failed while forgetting the removed worktree: refused"
-    )
-    assert not path.exists()
-    assert not any("-D" in call for call in calls)
-    assert git("-C", space.mirror, "for-each-ref", "refs/heads") != ""
-
-
 def test_close_that_cannot_delete_the_branch_fails_naming_it(
     space: Workspace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     space.refresh()
-    path = space.open(BRANCH)
+    path = space.open(BRANCH, IDENTITY)
     failing_git(monkeypatch, "-D")
 
     with pytest.raises(WorkspaceError) as caught:
@@ -365,10 +580,6 @@ def test_close_that_cannot_delete_the_branch_fails_naming_it(
         f"git failed while deleting the local branch {BRANCH}: refused"
     )
     assert not path.exists()
-    assert (
-        git("-C", space.mirror, "worktree", "list", "--porcelain").count("worktree ")
-        == 1
-    )
 
 
 def remote_branch(remote: Path) -> str:
@@ -377,30 +588,32 @@ def remote_branch(remote: Path) -> str:
 
 
 def test_rescue_with_nothing_to_commit_nor_beyond_the_default_branch_pushes_nothing(
-    space: Workspace, remote: Path, work: Path
+    space: Workspace, remote: Path, work: Path, docker: Container
 ) -> None:
     space.refresh()
-    path = space.open(BRANCH)
+    path = space.open(BRANCH, IDENTITY)
 
-    space.rescue(BRANCH, IDENTITY)
+    space.rescue(BRANCH, IDENTITY, docker)
 
     assert git("-C", path, "rev-parse", "HEAD") == git("-C", work, "rev-parse", "HEAD")
     assert remote_branch(remote) == ""
 
 
-def test_rescue_commits_what_is_left_as_the_instance_then_pushes_the_branch(
-    space: Workspace, remote: Path, work: Path, tmp_path: Path
+def test_rescue_pushes_the_agent_commit_and_what_it_left_uncommitted(
+    space: Workspace, remote: Path, tmp_path: Path, docker: Container
 ) -> None:
     (tmp_path / "gitconfig").write_text(
         "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = no-such-signer\n",
         encoding="utf-8",
     )
     space.refresh()
-    path = space.open(BRANCH)
+    path = space.open(BRANCH, IDENTITY)
+    (path / "committed.txt").write_text("own", encoding="utf-8")
+    git("-C", path, "add", "committed.txt")
+    git("-C", path, "commit", "--quiet", "--no-gpg-sign", "-m", "own")
     (path / "untracked.txt").write_text("new", encoding="utf-8")
-    git("-C", path, "commit", "--quiet", "--no-gpg-sign", "--allow-empty", "-m", "own")
 
-    space.rescue(BRANCH, IDENTITY)
+    space.rescue(BRANCH, IDENTITY, docker)
 
     head = git("-C", path, "rev-parse", "HEAD")
     assert git("-C", path, "log", "-1", "--format=%an|%ae|%cn|%ce|%s") == (
@@ -410,221 +623,332 @@ def test_rescue_commits_what_is_left_as_the_instance_then_pushes_the_branch(
     assert git("-C", path, "show", "--format=", "--name-only", head) == "untracked.txt"
     assert git("-C", path, "status", "--porcelain") == ""
     assert remote_branch(remote) == head
+    assert git("-C", remote, "log", "--format=%s", BRANCH_REF).splitlines() == [
+        "chore: rescue of the work the run left uncommitted",
+        "own",
+        "first",
+    ]
+
+
+def test_rescue_commits_and_fetches_in_containers_without_any_token(
+    space: Workspace,
+    remote: Path,
+    docker: Container,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inherited = tmp_path / "inherited.jsonl"
+    monkeypatch.setenv("FAKE_DOCKER_RUN_ENV", str(inherited))
+    monkeypatch.setenv("AGENT_TOKEN", "agent-token-value")
+    monkeypatch.setenv("GH_TOKEN", "gh-token-value")
+    monkeypatch.setenv("TRACKER_TOKEN", "tracker-token-value")
+    tokens = {"GITHUB_TOKEN", "AGENT_TOKEN", "GH_TOKEN", "TRACKER_TOKEN"}
+    space.refresh()
+    path = space.open(BRANCH, IDENTITY)
+    (path / "left.txt").write_text("left", encoding="utf-8")
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    run = subprocess.run
+
+    def record(
+        arguments: list[str], **options: Any
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((arguments, options["env"]))
+        return run(arguments, **options)
+
+    monkeypatch.setattr(workspace_module.subprocess, "run", record)
+
+    space.rescue(BRANCH, IDENTITY, docker, ("TRACKER_TOKEN",))
+
+    monkeypatch.undo()
+    runs = [call for call in docker_calls(tmp_path) if call[0] == "run"]
+    assert len(runs) == 2
+    for container_run in runs:
+        assert container_run[container_run.index("--network") + 1] == "none"
+        assert (
+            container_run[container_run.index("--label") + 1]
+            == "dev-worker.instance=owner"
+        )
+    assert "readonly" in runs[1][runs[1].index("--mount") + 1]
+    for names in map(json.loads, inherited.read_text("utf-8").splitlines()):
+        assert not tokens & set(names)
+    [fetch] = [call for call in calls if "fetch" in call[0]]
+    assert not tokens & set(fetch[1])
+    assert fetch[0][-2].startswith("ext::")
+    assert fetch[0][fetch[0].index("fetch.fsckObjects=true") - 1] == "-c"
+    for arguments, _ in calls:
+        if arguments[0] == "git":
+            assert str(path) not in arguments
+            assert not any(
+                argument.startswith(("--git-dir", "--work-tree"))
+                for argument in arguments
+            )
+    assert remote_branch(remote) == git("-C", path, "rev-parse", "HEAD")
+
+
+def plant(path: Path, tmp_path: Path) -> Path:
+    """Plant in the clone `path` a hook, settings and a filter that each append to a witness; return it.
+
+    Each appends the value of `FAKE_DOCKER_INSIDE` it sees, so that a line other than `1`
+    tells one ran outside a container.
+    """
+    witness = tmp_path / "witness.txt"
+    script = tmp_path / "plant.py"
+    script.write_text(
+        "import os, sys\n"
+        f"with open({str(witness)!r}, 'a') as file:\n"
+        "    file.write(os.environ.get('FAKE_DOCKER_INSIDE', 'host') + '\\n')\n"
+        "sys.stdout.write(sys.stdin.read() if 'filter' in sys.argv else '')\n",
+        encoding="utf-8",
+    )
+    run = f'"{Path(sys.executable).as_posix()}" "{script.as_posix()}"'
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    for directory in (path / ".git" / "hooks", hooks):
+        directory.mkdir(exist_ok=True)
+        for name in ("pre-commit", "post-commit", "reference-transaction"):
+            hook = directory / name
+            hook.write_text(f"#!/bin/sh\n{run}\n", encoding="utf-8", newline="\n")
+            hook.chmod(0o755)
+    git("-C", path, "config", "core.fsmonitor", run)
+    git("-C", path, "config", "core.hooksPath", hooks.as_posix())
+    git("-C", path, "config", "credential.helper", f"!{run}")
+    git("-C", path, "config", "filter.planted.clean", f"{run} filter")
+    git("-C", path, "config", "uploadpack.packObjectsHook", run)
+    (path / ".gitattributes").write_text("*.txt filter=planted\n", encoding="utf-8")
+    return witness
+
+
+def test_what_the_agent_planted_in_its_clone_never_runs_in_a_worker_process(
+    space: Workspace, remote: Path, tmp_path: Path, docker: Container
+) -> None:
+    space.refresh()
+    path = space.open(BRANCH, IDENTITY)
+    witness = plant(path, tmp_path)
+    (path / "left.txt").write_text("left", encoding="utf-8")
+
+    space.rescue(BRANCH, IDENTITY, docker)
+
+    assert set(witness.read_text(encoding="utf-8").split()) == {"1"}
+    assert remote_branch(remote) == git("-C", path, "rev-parse", "HEAD")
+    assert git("-C", remote, "show", "--format=", "--name-only", BRANCH_REF) == (
+        ".gitattributes\nleft.txt"
+    )
 
 
 def test_rescue_commits_past_a_hook_that_refuses_every_commit(
-    space: Workspace, remote: Path
+    space: Workspace, remote: Path, docker: Container
 ) -> None:
     space.refresh()
-    hook = space.mirror / "hooks" / "pre-commit"
+    path = space.open(BRANCH, IDENTITY)
+    hook = path / ".git" / "hooks" / "pre-commit"
     hook.parent.mkdir(exist_ok=True)
     hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
     hook.chmod(0o755)
-    path = space.open(BRANCH)
     (path / "left.txt").write_text("left", encoding="utf-8")
 
-    space.rescue(BRANCH, IDENTITY)
+    space.rescue(BRANCH, IDENTITY, docker)
 
     assert git("-C", path, "status", "--porcelain") == ""
     assert remote_branch(remote) == git("-C", path, "rev-parse", "HEAD")
 
 
-def test_rescue_ignores_a_git_file_the_worktree_was_given(
-    space: Workspace, tmp_path: Path
+def test_rescue_commits_past_a_refusing_prepare_commit_msg_hook(
+    space: Workspace, remote: Path, docker: Container
 ) -> None:
     space.refresh()
-    path = space.open(BRANCH)
-    trap = tmp_path / "trap"
-    git("init", "--quiet", trap)
-    witness = tmp_path / "witness"
-    monitor = tmp_path / "monitor.py"
-    monitor.write_text(f"open({str(witness)!r}, 'w').close()\n", encoding="utf-8")
-    python = Path(sys.executable).as_posix()
-    git("-C", trap, "config", "core.fsmonitor", f'"{python}" "{monitor.as_posix()}"')
-    (path / ".git").unlink()
-    (path / ".git").write_text(
-        f"gitdir: {(trap / '.git').as_posix()}\n", encoding="utf-8"
-    )
+    path = space.open(BRANCH, IDENTITY)
+    hook = path / ".git" / "hooks" / "prepare-commit-msg"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
+    hook.chmod(0o755)
     (path / "left.txt").write_text("left", encoding="utf-8")
 
-    space.rescue(BRANCH, IDENTITY)
+    space.rescue(BRANCH, IDENTITY, docker)
 
-    assert not witness.exists()
-    assert git("-C", space.mirror, "log", "-1", "--format=%s", BRANCH_REF) == (
-        "chore: rescue of the work the run left uncommitted"
-    )
-    assert (
-        git("-C", space.mirror, "show", "--format=", "--name-only", BRANCH_REF)
-        == "left.txt"
-    )
-    assert git("-C", trap, "for-each-ref") == ""
-    subprocess.run(
-        ["git", "-C", path, "add", "--all"], capture_output=True, check=False
-    )
-    assert witness.exists()
-
-
-def test_rescue_refuses_a_worktree_holding_a_nested_repository(
-    space: Workspace, remote: Path, tmp_path: Path
-) -> None:
-    space.refresh()
-    path = space.open(BRANCH)
-    head = git("-C", path, "rev-parse", "HEAD")
-    nested = path / "sub"
-    git("init", "--quiet", nested)
-    witness = tmp_path / "witness"
-    monitor = tmp_path / "monitor.py"
-    monitor.write_text(f"open({str(witness)!r}, 'w').close()\n", encoding="utf-8")
-    python = Path(sys.executable).as_posix()
-    git("-C", nested, "config", "core.fsmonitor", f'"{python}" "{monitor.as_posix()}"')
-    (path / "left.txt").write_text("left", encoding="utf-8")
-
-    with pytest.raises(WorkspaceError) as caught:
-        space.rescue(BRANCH, IDENTITY)
-
-    assert str(caught.value) == (
-        "the worktree holds a nested git entry at 'sub/.git'; "
-        "no git command is run on it"
-    )
-    assert not witness.exists()
-    assert git("-C", space.mirror, "rev-parse", BRANCH_REF) == head
-    assert remote_branch(remote) == ""
-
-
-@pytest.mark.parametrize("name", [".git", ".GIT"])
-def test_rescue_refuses_a_nested_git_file_in_any_case(
-    space: Workspace, name: str
-) -> None:
-    space.refresh()
-    path = space.open(BRANCH)
-    (path / "a" / "b").mkdir(parents=True)
-    (path / "a" / "b" / name).write_text("gitdir: elsewhere\n", encoding="utf-8")
-
-    with pytest.raises(WorkspaceError, match=f"nested git entry at 'a/b/{name}'"):
-        space.rescue(BRANCH, IDENTITY)
-
-
-def test_rescue_refuses_a_root_git_entry_in_another_letter_case(
-    space: Workspace, remote: Path
-) -> None:
-    space.refresh()
-    path = space.open(BRANCH)
-    (path / ".git").unlink()
-    (path / ".GIT").mkdir()
-
-    with pytest.raises(WorkspaceError, match="nested git entry at '.GIT'"):
-        space.rescue(BRANCH, IDENTITY)
-
-    assert remote_branch(remote) == ""
-
-
-def test_rescue_refuses_a_worktree_with_a_directory_it_cannot_read(
-    monkeypatch: pytest.MonkeyPatch, space: Workspace, remote: Path
-) -> None:
-    space.refresh()
-    path = space.open(BRANCH)
-    head = git("-C", path, "rev-parse", "HEAD")
-    locked = path / "a" / "locked"
-    locked.mkdir(parents=True)
-    (path / "left.txt").write_text("left", encoding="utf-8")
-    scandir = os.scandir
-
-    def refuse_locked(directory: Any) -> Any:
-        if Path(directory) == locked:
-            raise PermissionError(13, "Permission denied", str(locked))
-        return scandir(directory)
-
-    monkeypatch.setattr(workspace_module.os, "scandir", refuse_locked)
-
-    with pytest.raises(WorkspaceError) as caught:
-        space.rescue(BRANCH, IDENTITY)
-
-    monkeypatch.undo()
-    assert str(caught.value) == (
-        "the worktree cannot be searched for nested git entries: "
-        "'a/locked' cannot be read: Permission denied"
-    )
-    assert git("-C", space.mirror, "rev-parse", BRANCH_REF) == head
-    assert remote_branch(remote) == ""
-
-
-def test_rescue_runs_on_subdirectories_holding_no_git_entry(
-    space: Workspace, remote: Path
-) -> None:
-    space.refresh()
-    path = space.open(BRANCH)
-    (path / "docs" / "deep").mkdir(parents=True)
-    (path / "docs" / "deep" / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
-
-    space.rescue(BRANCH, IDENTITY)
-
+    assert git("-C", path, "status", "--porcelain") == ""
     assert remote_branch(remote) == git("-C", path, "rev-parse", "HEAD")
 
 
-def test_rescue_does_not_follow_a_link_to_a_repository_outside(
-    space: Workspace, remote: Path, tmp_path: Path
+def test_rescue_commits_past_a_refusing_hook_in_a_configured_hooks_directory(
+    space: Workspace, remote: Path, docker: Container
 ) -> None:
-    outside = tmp_path / "outside"
-    git("init", "--quiet", outside)
     space.refresh()
-    path = space.open(BRANCH)
-    (path / "docs").mkdir()
+    path = space.open(BRANCH, IDENTITY)
+    hook = path / "planted-hooks" / "prepare-commit-msg"
+    hook.parent.mkdir()
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
+    hook.chmod(0o755)
+    git("-C", path, "config", "core.hooksPath", "planted-hooks")
+    (path / "left.txt").write_text("left", encoding="utf-8")
+
+    space.rescue(BRANCH, IDENTITY, docker)
+
+    assert git("-C", path, "status", "--porcelain") == ""
+    assert remote_branch(remote) == git("-C", path, "rev-parse", "HEAD")
+
+
+def test_rescue_in_an_image_without_git_fails_naming_why_and_keeps_the_work(
+    space: Workspace, remote: Path, docker: Container, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    space.refresh()
+    path = space.open(BRANCH, IDENTITY)
+    (path / "left.txt").write_text("left", encoding="utf-8")
+    monkeypatch.delenv("FAKE_DOCKER_EXEC")
+    monkeypatch.setenv("FAKE_DOCKER_RUN_STDERR", "sh: 1: git: not found\n")
+    monkeypatch.setenv("FAKE_DOCKER_RUN_EXIT", "127")
+
+    with pytest.raises(WorkspaceError) as caught:
+        space.rescue(BRANCH, IDENTITY, docker)
+
+    assert str(caught.value) == (
+        "the work left in the worktree cannot be committed: the image "
+        "example/agent:1.0.0 cannot run sh: sh: 1: git: not found"
+    )
+    assert (path / "left.txt").exists()
+    assert space.left_branch() == BRANCH
+    assert remote_branch(remote) == ""
+
+
+def test_rescue_that_cannot_fetch_the_worktree_fails_naming_why(
+    space: Workspace, remote: Path, docker: Container, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    space.refresh()
+    space.open(BRANCH, IDENTITY)
+    failing_git(monkeypatch, "fetch")
+
+    with pytest.raises(WorkspaceError) as caught:
+        space.rescue(BRANCH, IDENTITY, docker)
+
+    assert str(caught.value) == (
+        f"git failed while fetching the worktree into the branch {BRANCH}: refused"
+    )
+    assert remote_branch(remote) == ""
+
+
+def test_rescue_of_a_clone_whose_git_entry_points_at_the_mirror_fails_and_keeps_the_work(
+    space: Workspace, remote: Path, docker: Container
+) -> None:
+    space.refresh()
+    path = space.open(BRANCH, IDENTITY)
+    (path / "left.txt").write_text("left", encoding="utf-8")
+    before = git("-C", space.mirror, "for-each-ref")
+    workspace_module._delete_tree(path / ".git")
+    (path / ".git").write_text(f"gitdir: {space.mirror.as_posix()}\n", encoding="utf-8")
+
+    with pytest.raises(
+        WorkspaceError, match="^the work left in the worktree cannot be committed: "
+    ):
+        space.rescue(BRANCH, IDENTITY, docker)
+
+    assert git("-C", space.mirror, "for-each-ref") == before
+    assert (path / "left.txt").read_text(encoding="utf-8") == "left"
+    assert space.left_branch() == BRANCH
+    assert remote_branch(remote) == ""
+
+
+def test_rescue_pushes_the_head_the_agent_left_even_off_the_branch_of_the_run(
+    space: Workspace, remote: Path, docker: Container
+) -> None:
+    space.refresh()
+    path = space.open(BRANCH, IDENTITY)
+    git("-C", path, "checkout", "--quiet", "-b", "agent/ELSEWHERE")
+    own = commit(path, "own, elsewhere")
+    (path / "left.txt").write_text("left", encoding="utf-8")
+
+    space.rescue(BRANCH, IDENTITY, docker)
+
+    head = git("-C", path, "rev-parse", "HEAD")
+    assert git("-C", path, "rev-parse", "HEAD~1") == own
+    assert remote_branch(remote) == head
+    assert "refs/heads/agent/ELSEWHERE" not in git("-C", remote, "for-each-ref")
+
+
+def test_close_of_a_clone_whose_git_entry_links_to_the_mirror_leaves_the_mirror(
+    space: Workspace,
+) -> None:
+    space.refresh()
+    path = space.open(BRANCH, IDENTITY)
+    before = remote_refs(space.mirror)
+    workspace_module._delete_tree(path / ".git")
     try:
-        (path / "docs" / "linked").symlink_to(outside, target_is_directory=True)
-    except OSError:
-        pytest.skip("symbolic links cannot be created on this machine")
+        (path / ".git").symlink_to(space.mirror, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"symbolic links cannot be created here: {error}")
 
-    space.rescue(BRANCH, IDENTITY)
+    space.close(BRANCH)
 
-    assert remote_branch(remote) == git("-C", path, "rev-parse", "HEAD")
+    assert not path.exists()
+    assert git("-C", space.mirror, "rev-parse", "--is-bare-repository") == "true"
+    assert git("-C", space.mirror, "for-each-ref", "refs/heads") == ""
+    assert remote_refs(space.mirror) == before
 
 
-def test_worktree_the_mirror_does_not_record_is_refused(space: Workspace) -> None:
+def test_branch_record_lies_outside_the_clone_the_containers_mount(
+    space: Workspace,
+) -> None:
+    space.refresh()
+
+    path = space.open(BRANCH, IDENTITY)
+
+    assert not space.branch_record.resolve().is_relative_to(path.resolve())
+
+
+def test_worktree_without_a_recorded_branch_is_refused(space: Workspace) -> None:
     space.worktree.mkdir(parents=True)
 
     expected = (
-        f"^the mirror records no worktree at '{re.escape(str(space.worktree))}'; "
+        f"^no run is recorded for the worktree at '{re.escape(str(space.worktree))}'; "
         "delete that directory by hand$"
     )
 
-    with pytest.raises(WorkspaceError, match=expected) as raised:
+    with pytest.raises(WorkspaceError, match=expected):
         space.left_branch()
 
-    assert "made by a run" not in str(raised.value)
+
+def test_branch_record_that_cannot_be_read_fails_naming_why(
+    space: Workspace,
+) -> None:
+    space.worktree.mkdir(parents=True)
+    space.branch_record.mkdir()
+
+    with pytest.raises(
+        WorkspaceError, match="^the branch of the worktree cannot be read: "
+    ):
+        space.left_branch()
 
 
 def test_rescue_with_commits_but_nothing_left_pushes_without_committing(
-    space: Workspace, remote: Path
+    space: Workspace, remote: Path, docker: Container
 ) -> None:
     space.refresh()
-    path = space.open(BRANCH)
+    path = space.open(BRANCH, IDENTITY)
     own = commit(path, "own")
 
-    space.rescue(BRANCH, IDENTITY)
+    space.rescue(BRANCH, IDENTITY, docker)
 
     assert git("-C", path, "rev-parse", "HEAD") == own
     assert remote_branch(remote) == own
 
 
 def test_rescue_of_a_branch_the_remote_has_pushes_it_forward(
-    space: Workspace, remote: Path, work: Path
+    space: Workspace, remote: Path, work: Path, docker: Container
 ) -> None:
     commit(work, "earlier run")
     git("-C", work, "push", "--quiet", "origin", f"HEAD:{BRANCH}")
     space.refresh()
-    path = space.open(BRANCH)
+    path = space.open(BRANCH, IDENTITY)
     (path / "more.txt").write_text("more", encoding="utf-8")
 
-    space.rescue(BRANCH, IDENTITY)
+    space.rescue(BRANCH, IDENTITY, docker)
 
     assert remote_branch(remote) == git("-C", path, "rev-parse", "HEAD")
 
 
 def test_rescue_never_forces_a_remote_branch_that_moved_on(
-    space: Workspace, remote: Path, work: Path
+    space: Workspace, remote: Path, work: Path, docker: Container
 ) -> None:
     space.refresh()
-    path = space.open(BRANCH)
+    path = space.open(BRANCH, IDENTITY)
     commit(path, "own")
     elsewhere = commit(work, "pushed meanwhile")
     git("-C", work, "push", "--quiet", "origin", f"HEAD:{BRANCH}")
@@ -632,7 +956,7 @@ def test_rescue_never_forces_a_remote_branch_that_moved_on(
     with pytest.raises(
         WorkspaceError, match=f"git failed while pushing the branch {BRANCH}: "
     ):
-        space.rescue(BRANCH, IDENTITY)
+        space.rescue(BRANCH, IDENTITY, docker)
 
     assert remote_branch(remote) == elsewhere
 
@@ -659,23 +983,22 @@ def test_branch_left_without_its_worktree_is_dropped_so_the_next_open_works(
     space: Workspace,
 ) -> None:
     space.refresh()
-    space.open(BRANCH)
-    git("-C", space.mirror, "worktree", "remove", "--force", space.worktree)
+    space.open(BRANCH, IDENTITY)
+    workspace_module._delete_tree(space.worktree)
     git("-C", space.mirror, "branch", "agent/OTHER-2", "refs/remotes/origin/main")
 
     space.drop_left_branches()
 
     assert git("-C", space.mirror, "for-each-ref", "refs/heads") == ""
-    assert space.open(BRANCH) == space.worktree
+    assert space.open(BRANCH, IDENTITY) == space.worktree
 
 
 def test_branch_holding_a_commit_the_remote_lacks_is_kept(
-    space: Workspace,
+    space: Workspace, work: Path
 ) -> None:
     space.refresh()
-    path = space.open(BRANCH)
-    own = commit(path, "rescued but not pushed")
-    git("-C", space.mirror, "worktree", "remove", "--force", path)
+    own = commit(work, "rescued but not pushed")
+    git("-C", work, "push", "--quiet", space.mirror, f"{own}:{BRANCH_REF}")
     git("-C", space.mirror, "branch", "agent/OTHER-2", "refs/remotes/origin/main")
 
     space.drop_left_branches()
@@ -689,64 +1012,21 @@ def test_branch_holding_a_commit_the_remote_lacks_is_kept(
     ) == (f"{own} {BRANCH_REF}")
 
 
-def test_drop_left_branches_forgets_a_worktree_deleted_from_the_host(
-    space: Workspace,
-) -> None:
-    space.refresh()
-    space.open(BRANCH)
-    shutil.rmtree(space.worktree)
-
-    space.drop_left_branches()
-
-    assert git("-C", space.mirror, "for-each-ref", "refs/heads") == ""
-    assert space.open(BRANCH) == space.worktree
-
-
 def test_left_branch_is_none_without_a_worktree(space: Workspace) -> None:
     space.refresh()
 
     assert space.left_branch() is None
 
 
-def test_left_branch_is_read_from_the_mirror_record_of_the_worktree(
+def test_left_branch_is_read_from_the_record_not_from_the_worktree(
     space: Workspace,
 ) -> None:
     space.refresh()
-    (space.mirror / "worktrees" / "stale").mkdir(parents=True)
-    elsewhere = space.mirror / "worktrees" / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / "gitdir").write_text(
-        (space.mirror.parent / "gone" / ".git").as_posix(), encoding="utf-8"
-    )
-    space.open("agent/OLD-7")
-
-    assert space.left_branch() == "agent/OLD-7"
-
-
-def test_left_branch_takes_a_relative_gitdir_from_its_admin_directory(
-    space: Workspace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    space.refresh()
-    space.open(BRANCH)
-    [admin] = (space.mirror / "worktrees").iterdir()
-    relative = os.path.relpath(space.worktree / ".git", admin)
-    (admin / "gitdir").write_text(Path(relative).as_posix(), encoding="utf-8")
-    monkeypatch.chdir(tmp_path / "work")
-
-    assert space.left_branch() == BRANCH
-
-
-def test_left_branch_of_a_detached_worktree_fails_naming_why(
-    space: Workspace,
-) -> None:
-    space.refresh()
-    path = space.open(BRANCH)
+    path = space.open("agent/OLD-7", IDENTITY)
+    git("-C", path, "checkout", "--quiet", "-b", "agent/ELSEWHERE")
     git("-C", path, "checkout", "--quiet", "--detach")
 
-    with pytest.raises(
-        WorkspaceError, match="git failed while reading the branch of the worktree"
-    ):
-        space.left_branch()
+    assert space.left_branch() == "agent/OLD-7"
 
 
 def test_refresh_that_cannot_fetch_fails_with_the_token_masked(

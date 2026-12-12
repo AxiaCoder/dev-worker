@@ -8,7 +8,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -263,16 +263,27 @@ class FakeWorkspace:
         """Record the deletion of the local branches left by earlier runs."""
         self._step("drop_left_branches")
 
-    def rescue(self, branch: str, identity: GitIdentity) -> None:
-        """Record the rescue of `branch` as `identity`."""
+    def rescue(
+        self,
+        branch: str,
+        identity: GitIdentity,
+        container: object,
+        hidden: Collection[str] = (),
+    ) -> None:
+        """Record the rescue of `branch` as `identity`, and keep `container` and `hidden`."""
+        self.rescued_with = (container, tuple(hidden))
         self._step("rescue", branch, identity.name, identity.email)
 
     def refresh(self) -> None:
         """Record the refresh."""
         self._step("refresh")
 
-    def open(self, branch: str) -> Path:
-        """Record the opening on `branch`."""
+    def open(
+        self, branch: str, identity: GitIdentity, hidden: Collection[str] = ()
+    ) -> Path:
+        """Record the opening on `branch` as `identity`, and keep `hidden`."""
+        self.opened_as = identity
+        self.opened_hiding = tuple(hidden)
         self._step("open", branch)
         return Path("worktree")
 
@@ -1425,8 +1436,10 @@ def test_claim_delay_starts_after_the_worktree_left_by_an_earlier_run_is_rescued
     serve_timed(monkeypatch, tracker)
     rescue = workspace.rescue
 
-    def slow_rescue(branch: str, identity: GitIdentity) -> None:
-        rescue(branch, identity)
+    def slow_rescue(
+        branch: str, identity: GitIdentity, *others: Any, **options: Any
+    ) -> None:
+        rescue(branch, identity, *others, **options)
         if branch == "agent/OLD-7":
             tracker.clock[0] += 1000.0
             tracker.wall[0] += 1000.0
@@ -1974,6 +1987,9 @@ def test_container_runs_claude_on_the_ticket_with_the_worker_rules_and_only_the_
             "TWG_SITE": "example.atlassian.net",
             "TWG_USER": "worker@example.com",
             "IS_SANDBOX": "1",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "safe.directory",
+            "GIT_CONFIG_VALUE_0": "/workspace",
         },
         {
             "CLAUDE_CODE_OAUTH_TOKEN": "agent-token",
@@ -2271,6 +2287,9 @@ def test_container_of_an_api_key_agent_gets_the_key_as_anthropic_api_key_and_no_
             "TWG_SITE": "example.atlassian.net",
             "TWG_USER": "worker@example.com",
             "IS_SANDBOX": "1",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "safe.directory",
+            "GIT_CONFIG_VALUE_0": "/workspace",
         },
         {
             "ANTHROPIC_API_KEY": "agent-key",
@@ -2585,6 +2604,35 @@ def test_container_that_fails_fails_the_run_naming_why_without_the_mandate(
 
 def test_make_container_returns_a_container() -> None:
     assert isinstance(MAKE_CONTAINER("example/image:1.0", Path("instance")), Container)
+
+
+def test_run_opens_its_worktree_as_the_instance_and_rescues_it_in_its_containers_without_its_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    instance: Path,
+    workspace: FakeWorkspace,
+    container: FakeContainer,
+) -> None:
+    answer = run_mandate(
+        monkeypatch, capsysbinary, encode(valid_input()), instance=instance
+    )
+
+    assert answer["status"] == "completed"
+    assert workspace.opened_as.email == (
+        "12345678+example-worker@users.noreply.github.com"
+    )
+    assert workspace.opened_hiding == workspace.rescued_with[1]
+    assert workspace.rescued_with == (
+        container,
+        (
+            "JIRA_TOKEN",
+            "GITHUB_AGENT_TOKEN",
+            "GITHUB_WORKER_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+        ),
+    )
 
 
 def test_worktree_is_closed_when_the_mandate_fails(
@@ -7104,8 +7152,10 @@ def test_done_whose_review_checkout_cannot_be_made_is_not_reviewed_nor_merged(
     stub = serve(monkeypatch, demo_ticket())
     open_worktree = workspace.open
 
-    def open_then_fail(branch: str) -> Path:
-        opened = open_worktree(branch)
+    def open_then_fail(
+        branch: str, identity: GitIdentity, hidden: Collection[str] = ()
+    ) -> Path:
+        opened = open_worktree(branch, identity, hidden)
         workspace.fail = step
         return opened
 

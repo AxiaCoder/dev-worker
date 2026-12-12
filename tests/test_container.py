@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 import sys
@@ -1097,3 +1098,111 @@ def test_agent_command_carries_the_previous_stop_in_its_prompt() -> None:
     command = agent_command(TICKET, "Rules", 5, OUTCOMES, DEADLINE, "opus", section)
 
     assert command[2] == ticket_prompt(TICKET, DEADLINE, section)
+
+
+def test_tool_command_runs_a_disposable_container_with_no_network_and_only_the_safe_directory_setting(
+    tmp_path: Path,
+) -> None:
+    arguments = container().tool_command(tmp_path, readonly=True)
+
+    assert arguments[:2] == [sys.executable, str(FAKE_DOCKER)]
+    name = arguments[arguments.index("--name") + 1]
+    assert NAME.fullmatch(name)
+    assert arguments[2:] == [
+        "run",
+        "--rm",
+        "--interactive",
+        "--network",
+        "none",
+        "--name",
+        name,
+        "--label",
+        f"dev-worker.instance={OWNER}",
+        "--mount",
+        mount_option(tmp_path, readonly=True),
+        "--workdir",
+        "/workspace",
+        "--env",
+        "GIT_CONFIG_COUNT=1",
+        "--env",
+        "GIT_CONFIG_KEY_0=safe.directory",
+        "--env",
+        "GIT_CONFIG_VALUE_0=/workspace",
+        IMAGE,
+    ]
+
+
+def test_run_tool_gives_docker_only_the_environment_it_is_handed_and_returns_stdout(
+    record: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    inherited = tmp_path / "inherited.jsonl"
+    answer(monkeypatch, "run", stdout="done\n")
+    monkeypatch.setenv("WORKER_SECRET", "s3cret")
+    environment = {
+        "PATH": "",
+        "SYSTEMROOT": "",
+        "FAKE_DOCKER_RECORD": str(record),
+        "FAKE_DOCKER_RUN_STDOUT": "done\n",
+        "FAKE_DOCKER_RUN_ENV": str(inherited),
+    }
+
+    stdout = container().run_tool(tmp_path, ("git", "status"), 5, environment)
+
+    assert stdout == "done\n"
+    [call] = calls(record)
+    assert call[0] == "run"
+    assert call[-3:] == [IMAGE, "git", "status"]
+    assert "WORKER_SECRET" not in json.loads(inherited.read_text("utf-8"))
+
+
+def test_run_tool_in_an_image_lacking_the_program_raises_naming_it(
+    record: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    answer(monkeypatch, "run", stderr="sh: 1: git: not found\n", code=127)
+
+    with pytest.raises(ContainerError) as raised:
+        container().run_tool(tmp_path, ("sh", "-c", "git add"), 5, dict(os.environ))
+
+    assert str(raised.value) == (
+        f"the image {IMAGE} cannot run sh: sh: 1: git: not found"
+    )
+
+
+def test_run_tool_whose_command_fails_raises_naming_why(
+    record: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    answer(monkeypatch, "run", stderr="fatal: refused\n", code=1)
+
+    with pytest.raises(ContainerError) as raised:
+        container().run_tool(tmp_path, ("git", "add"), 5, dict(os.environ))
+
+    [call] = calls(record)
+    name = call[call.index("--name") + 1]
+    assert str(raised.value) == (
+        f"docker failed while running git in the container {name}: fatal: refused"
+    )
+
+
+def test_run_tool_still_running_when_the_time_is_up_is_removed_by_its_name(
+    record: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    answer(monkeypatch, "run", sleep=5)
+
+    with pytest.raises(ContainerError) as raised:
+        container().run_tool(tmp_path, ("git", "add"), 1.5, dict(os.environ))
+
+    run_call, remove_call = calls(record)
+    name = run_call[run_call.index("--name") + 1]
+    assert remove_call == ["rm", "--force", name]
+    assert str(raised.value) == (
+        f"the container {name} did not end within 1.5 seconds and was removed"
+    )
+
+
+def test_run_tool_with_docker_that_cannot_be_started_raises(tmp_path: Path) -> None:
+    absent = Container(IMAGE, OWNER, command=[str(tmp_path / "no-docker")])
+
+    with pytest.raises(ContainerError) as raised:
+        absent.run_tool(tmp_path, ("git", "add"), 5, dict(os.environ))
+
+    assert str(raised.value).startswith("docker could not be started: ")
